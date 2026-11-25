@@ -1,0 +1,64 @@
+# QuickTodo (`v1.7.2`)
+
+现代跨平台「随手记待办 + 每日吃药提醒」工具，基于 **Tauri 2.0（Rust + TypeScript/HTML）** 构建：一套核心业务逻辑与一套界面代码，同时支持 **Windows 桌面端** 与 **Android 手机端**，通过 **WebDAV** 实现安全的多端双向同步。
+
+## 文档索引
+
+- **[docs/DESIGN.md](./docs/DESIGN.md)**：完整产品交互、跨端提醒架构、数据模型与工程规范（权威设计文档）
+- **[SYNC_PROTOCOL.md](./SYNC_PROTOCOL.md)**：WebDAV 三方合并（Three-Way Merge）同步协议规范
+- **[AGENTS.md](./AGENTS.md)**：开发协作与「代码-文档同步更新」规范
+
+## 核心特性
+
+- **Windows 桌面无感随手记**
+  - 常驻右下角系统托盘，点击关闭按钮自动隐藏到托盘
+  - 全局快捷键（默认 `Alt + Q`，可在设置里自定义）随时呼出并自动聚焦输入框
+  - 回车立即保存（`Shift+Enter` 换行写备注），支持 `#工作 #想法` 自动提取标签，`Esc` 隐藏回托盘
+  - 一键窗口置顶（Pin），支持开机静默自启动到托盘
+- **独立「💊 每日吃药」卡片**
+  - 与普通待办职责分离：无药时自动隐藏不占空间；点击顶部 `💊` 图标添加药品后自动置顶显示
+  - **同时间点自动合并**：同一时间点的多种药合为一组，支持「一键全服」批量打卡，也支持单点某一种药独立打卡/撤销
+  - 支持「按时间打卡 / 药品清单」双视图、每日全服完自动折叠、统一的「吃药计划管理」批量录入弹窗（手风琴展开、一键复制全部属性只改药名、数量+自由自定义单位、一天 1/2/3 次及任意时间点编辑、停药开关保留配置）
+- **跨端强提醒与应用内日历看板 (`📅`)**
+  - 同一时间点多种药在桌面端与手机端均自动合并为单条提醒，支持一键全部打卡
+  - **Android 原生闹钟唤醒**：基于 `AlarmManager.setAlarmClock` + 锁屏全屏弹窗 (`ReminderAlertActivity`)，息屏到点亮屏响铃提醒，锁屏直接一键打卡并自动同步回应用
+  - 应用内月历看板同时投射普通定时待办与吃药打卡状态（绿点已服 / 红点漏服）
+- **删除保护 + WebDAV 三方合并同步**
+  - 删除待办底部弹出 5 秒「撤销」条，并自动进入仅存于本地的 30 天「最近删除」
+  - 本地 `last_synced.json` 基准三方合并，云端 `todos.json` 零 `tombstones`；同时导出可读 `todos.md` 支持外部编辑双向合并
+  - 兼容坚果云、Nextcloud、Alist、NAS 等标准 WebDAV 服务
+
+## 坚果云 WebDAV 配置示例
+
+1. 登录坚果云网页版 → 右上角账号 → **账户信息 → 安全选项 → 第三方应用管理** → 添加应用，生成**应用密码**。
+2. 在 QuickTodo 的 **设置 → WebDAV 同步** 中：
+   - 勾选启用同步，点击“填入坚果云模板”（`https://dav.jianguoyun.com/dav/`）
+   - 同步目录名填写如 `QuickTodo` 或 `todo`，填写登录邮箱与**应用密码**
+3. 点击 **测试连接** → **保存设置** 或 **立即双向同步**，PC 与安卓填相同配置即可双向互通。
+
+## 常用开发与构建命令
+
+```powershell
+# 安装前端依赖
+npm install
+
+# 运行 Rust 同步/Markdown 单元测试
+cd src-tauri && cargo test --lib
+
+# 前端类型检查与构建
+npm run build
+
+# Windows 桌面端开发调试
+npm run tauri:dev
+
+# 编译 Windows 独立 Release 可执行文件
+npx tauri build --no-bundle
+
+# 编译 Android arm64 APK（需配置 ANDROID_HOME / NDK_HOME / JAVA_HOME）
+npx tauri android build --apk --target aarch64
+```
+
+## 成品输出位置
+
+- **Windows 独立版**：`release/QuickTodo.exe`
+- **Android 安装包**：`release/QuickTodo-android-v<版本号>-<yyyyMMdd-HHmm>.apk`

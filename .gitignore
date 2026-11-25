@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+
+# Frontend build output
+dist/
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+
+# Compiled release binaries (upload to GitHub Releases instead of committing)
+release/
+
+# Android generated build artifacts & compiled native libs
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/build/
+src-tauri/gen/android/app/build/
+src-tauri/gen/android/local.properties
+src-tauri/gen/android/app/src/main/jniLibs/
+src-tauri/gen/android/app/src/main/assets/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
+
+# Local secrets / keystores
+*.jks
+*.keystore
+key.properties
+keystore.properties
+settings.json
+todos.json
+last_synced.json
+trash.json

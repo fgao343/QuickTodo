@@ -1,0 +1,1135 @@
+package com.quicktodo.app
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.AlarmManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.RingtoneManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.asin
+import kotlin.math.exp
+import kotlin.math.sin
+
+object ReminderAlarmHelper {
+  const val CHANNEL_ID = "quicktodo_alarm_reminders_v4"
+  private const val PREFS_NAME = "quicktodo_native_alarms"
+  private const val KEY_ALARMS_JSON = "alarms_json"
+  private const val KEY_PENDING_CHECKINS = "pending_checkins_json"
+  private const val KEY_REMINDER_SOUND = "reminder_sound_id"
+
+  const val EXTRA_NOTIF_ID = "qt_notif_id"
+  const val EXTRA_TODO_ID = "qt_todo_id"
+  const val EXTRA_TITLE = "qt_title"
+  const val EXTRA_BODY = "qt_body"
+  const val EXTRA_REPEAT_RULE = "qt_repeat_rule"
+  const val EXTRA_SLOT = "qt_slot"
+  const val EXTRA_DOSAGE = "qt_dosage"
+  const val EXTRA_TRIGGER_MS = "qt_trigger_ms"
+
+  private val mainHandler = Handler(Looper.getMainLooper())
+  private var activePlayer: MediaPlayer? = null
+  private var activeFocusRequest: AudioFocusRequest? = null
+  private var activePlayToken: Long = 0L
+  private var activeIsLooping: Boolean = false
+
+  fun setReminderSound(context: Context, soundId: String) {
+    val clean = when (soundId.trim().lowercase(Locale.US)) {
+      "chime", "bell", "digital", "soft", "system", "mute" -> soundId.trim().lowercase(Locale.US)
+      else -> "chime"
+    }
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putString(KEY_REMINDER_SOUND, clean)
+      .apply()
+  }
+
+  fun getReminderSound(context: Context): String {
+    return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .getString(KEY_REMINDER_SOUND, "chime") ?: "chime"
+  }
+
+  fun getReminderSoundLabel(context: Context): String {
+    return when (getReminderSound(context)) {
+      "bell" -> "明亮铃铛"
+      "digital" -> "电子闹钟"
+      "soft" -> "温柔轻提示"
+      "system" -> "系统默认"
+      "mute" -> "静音"
+      else -> "清脆风铃"
+    }
+  }
+
+  fun getAlarmVolumeHint(context: Context): String {
+    return try {
+      val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+      val alarmCur = am.getStreamVolume(AudioManager.STREAM_ALARM)
+      val alarmMax = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+      "闹钟音量 $alarmCur/$alarmMax"
+    } catch (_: Exception) {
+      ""
+    }
+  }
+
+  private fun synthesizeSoundPcm(soundId: String): ShortArray {
+    val sr = 16000
+    val totalSecs = when (soundId) {
+      "soft" -> 1.4
+      "digital" -> 1.6
+      else -> 2.1
+    }
+    val buf = ShortArray((sr * totalSecs).toInt())
+
+    fun addTone(freq: Double, startSec: Double, durSec: Double, wave: String, vol: Double) {
+      val s0 = (startSec * sr).toInt().coerceAtLeast(0)
+      val s1 = ((startSec + durSec) * sr).toInt().coerceAtMost(buf.size)
+      val len = (s1 - s0).coerceAtLeast(1)
+      for (i in s0 until s1) {
+        val t = (i - s0).toDouble() / sr
+        val frac = (i - s0).toDouble() / len
+        val env = if (frac < 0.05) frac / 0.05 else exp(-3.8 * (frac - 0.05))
+        val phase = 2.0 * PI * freq * t
+        val raw = when (wave) {
+          "square" -> if (sin(phase) >= 0.0) 0.72 else -0.72
+          "triangle" -> (2.0 / PI) * asin(sin(phase))
+          else -> sin(phase)
+        }
+        val sample = (buf[i].toDouble() + raw * env * vol * 29000.0)
+          .coerceIn(-32000.0, 32000.0)
+        buf[i] = sample.toInt().toShort()
+      }
+    }
+
+    when (soundId) {
+      "bell" -> {
+        addTone(880.0, 0.0, 0.34, "triangle", 0.9)
+        addTone(1318.5, 0.22, 0.55, "sine", 0.85)
+        addTone(880.0, 0.95, 0.34, "triangle", 0.9)
+        addTone(1318.5, 1.17, 0.6, "sine", 0.85)
+      }
+      "digital" -> {
+        for (at in doubleArrayOf(0.0, 0.17, 0.34, 0.72, 0.89, 1.06)) {
+          addTone(1046.5, at, 0.11, "square", 0.62)
+        }
+      }
+      "soft" -> {
+        addTone(440.0, 0.0, 0.42, "sine", 0.78)
+        addTone(554.37, 0.3, 0.58, "sine", 0.78)
+      }
+      else -> {
+        // "chime"
+        addTone(659.25, 0.0, 0.24, "sine", 0.88)
+        addTone(830.61, 0.16, 0.24, "sine", 0.88)
+        addTone(987.77, 0.32, 0.42, "sine", 0.88)
+        addTone(659.25, 0.95, 0.24, "sine", 0.88)
+        addTone(830.61, 1.11, 0.24, "sine", 0.88)
+        addTone(987.77, 1.27, 0.5, "sine", 0.88)
+      }
+    }
+    return buf
+  }
+
+  private fun ensureWavFile(context: Context, soundId: String): File {
+    val file = File(context.cacheDir, "qt_alarm_${soundId}_v1.wav")
+    if (file.exists() && file.length() > 44L) return file
+
+    val pcm = synthesizeSoundPcm(soundId)
+    val dataSize = pcm.size * 2
+    val totalDataLen = dataSize + 36
+    val sr = 16000
+    val byteRate = sr * 2
+
+    val header = ByteArray(44)
+    fun putAscii(offset: Int, s: String) {
+      for (i in s.indices) header[offset + i] = s[i].code.toByte()
+    }
+    fun putIntLE(offset: Int, v: Int) {
+      header[offset] = (v and 0xff).toByte()
+      header[offset + 1] = ((v shr 8) and 0xff).toByte()
+      header[offset + 2] = ((v shr 16) and 0xff).toByte()
+      header[offset + 3] = ((v shr 24) and 0xff).toByte()
+    }
+    fun putShortLE(offset: Int, v: Int) {
+      header[offset] = (v and 0xff).toByte()
+      header[offset + 1] = ((v shr 8) and 0xff).toByte()
+    }
+
+    putAscii(0, "RIFF")
+    putIntLE(4, totalDataLen)
+    putAscii(8, "WAVE")
+    putAscii(12, "fmt ")
+    putIntLE(16, 16)
+    putShortLE(20, 1)
+    putShortLE(22, 1)
+    putIntLE(24, sr)
+    putIntLE(28, byteRate)
+    putShortLE(32, 2)
+    putShortLE(34, 16)
+    putAscii(36, "data")
+    putIntLE(40, dataSize)
+
+    val bytes = ByteArray(dataSize)
+    for (i in pcm.indices) {
+      val s = pcm[i].toInt()
+      bytes[i * 2] = (s and 0xff).toByte()
+      bytes[i * 2 + 1] = ((s shr 8) and 0xff).toByte()
+    }
+
+    FileOutputStream(file).use { fos ->
+      fos.write(header)
+      fos.write(bytes)
+      fos.flush()
+    }
+    return file
+  }
+
+  private fun chooseAudioAttributes(context: Context): AudioAttributes {
+    val usage = try {
+      val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+      val alarmVol = am.getStreamVolume(AudioManager.STREAM_ALARM)
+      val mediaVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+      if (alarmVol > 0 || mediaVol == 0) {
+        AudioAttributes.USAGE_ALARM
+      } else {
+        AudioAttributes.USAGE_MEDIA
+      }
+    } catch (_: Exception) {
+      AudioAttributes.USAGE_ALARM
+    }
+    return AudioAttributes.Builder()
+      .setUsage(usage)
+      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+      .build()
+  }
+
+  private fun requestTransientFocus(context: Context, attrs: AudioAttributes) {
+    try {
+      val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        activeFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+          .setAudioAttributes(attrs)
+          .setWillPauseWhenDucked(false)
+          .build()
+        am.requestAudioFocus(req)
+        activeFocusRequest = req
+      } else {
+        @Suppress("DEPRECATION")
+        am.requestAudioFocus(null, AudioManager.STREAM_ALARM, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+      }
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun abandonFocus(context: Context) {
+    try {
+      val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        activeFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+        activeFocusRequest = null
+      }
+    } catch (_: Exception) {
+    }
+  }
+
+  fun startVibration(context: Context, repeat: Boolean) {
+    try {
+      val pattern = if (repeat) {
+        longArrayOf(0, 400, 260, 400, 800)
+      } else {
+        longArrayOf(0, 350, 200, 350)
+      }
+      val repeatIdx = if (repeat) 0 else -1
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+        vm?.defaultVibrator?.vibrate(VibrationEffect.createWaveform(pattern, repeatIdx))
+      } else {
+        @Suppress("DEPRECATION")
+        val v = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          v?.vibrate(VibrationEffect.createWaveform(pattern, repeatIdx))
+        } else {
+          @Suppress("DEPRECATION")
+          v?.vibrate(pattern, repeatIdx)
+        }
+      }
+    } catch (_: Exception) {
+    }
+  }
+
+  fun stopVibration(context: Context) {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+        vm?.defaultVibrator?.cancel()
+      } else {
+        @Suppress("DEPRECATION")
+        val v = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        v?.cancel()
+      }
+    } catch (_: Exception) {
+    }
+  }
+
+  /**
+   * Synchronously starts MediaPlayer on the calling main thread (or posts if off-main).
+   * Running synchronously inside ReminderPlaybackService / onReceive prevents Android from
+   * suspending the process before playback even starts!
+   */
+  fun playAlertSound(
+    context: Context,
+    soundIdOverride: String? = null,
+    loop: Boolean = false,
+    maxDurationMs: Long = 5500L,
+    withVibration: Boolean = true,
+    onDone: (() -> Unit)? = null
+  ) {
+    val appCtx = context.applicationContext
+    val soundId = soundIdOverride ?: getReminderSound(appCtx)
+
+    val runPlay: () -> Unit = {
+      if (withVibration) {
+        startVibration(appCtx, repeat = loop)
+      }
+      if (soundId == "mute") {
+        stopAlertSoundOnly(appCtx)
+        onDone?.invoke()
+      } else {
+        val existing = activePlayer
+        if (existing != null && existing.isPlaying && loop && !activeIsLooping && soundIdOverride == null) {
+          try {
+            existing.isLooping = true
+            activeIsLooping = true
+            val token = ++activePlayToken
+            mainHandler.postDelayed({
+              if (activePlayToken == token) {
+                stopAllAlertEffects(appCtx)
+                onDone?.invoke()
+              }
+            }, maxDurationMs)
+          } catch (_: Exception) {
+          }
+        } else {
+          stopAlertSoundOnly(appCtx)
+          val token = ++activePlayToken
+          activeIsLooping = loop
+
+          try {
+            val attrs = chooseAudioAttributes(appCtx)
+            requestTransientFocus(appCtx, attrs)
+            val mp = MediaPlayer()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+              mp.setAudioAttributes(attrs)
+            }
+            if (soundId == "system") {
+              val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+              if (uri == null) {
+                mp.release()
+                onDone?.invoke()
+              } else {
+                mp.setDataSource(appCtx, uri)
+                mp.isLooping = loop
+                mp.setOnCompletionListener { player ->
+                  if (!loop) {
+                    try { player.release() } catch (_: Exception) {}
+                    if (activePlayer === player) activePlayer = null
+                    abandonFocus(appCtx)
+                    onDone?.invoke()
+                  }
+                }
+                mp.prepare()
+                mp.start()
+                activePlayer = mp
+              }
+            } else {
+              val wav = ensureWavFile(appCtx, soundId)
+              mp.setDataSource(wav.absolutePath)
+              mp.isLooping = loop
+              mp.setOnCompletionListener { player ->
+                if (!loop) {
+                  try { player.release() } catch (_: Exception) {}
+                  if (activePlayer === player) activePlayer = null
+                  abandonFocus(appCtx)
+                  onDone?.invoke()
+                }
+              }
+              mp.prepare()
+              mp.start()
+              activePlayer = mp
+            }
+
+            mainHandler.postDelayed({
+              if (activePlayToken == token) {
+                stopAllAlertEffects(appCtx)
+                onDone?.invoke()
+              }
+            }, maxDurationMs)
+          } catch (_: Exception) {
+            onDone?.invoke()
+          }
+        }
+      }
+    }
+
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      runPlay()
+    } else {
+      mainHandler.post(runPlay)
+    }
+  }
+
+  private fun stopAlertSoundOnly(context: Context) {
+    try {
+      activePlayer?.let { mp ->
+        try {
+          if (mp.isPlaying) mp.stop()
+        } catch (_: Exception) {
+        }
+        try {
+          mp.release()
+        } catch (_: Exception) {
+        }
+      }
+      activePlayer = null
+      activeIsLooping = false
+      abandonFocus(context)
+    } catch (_: Exception) {
+    }
+  }
+
+  fun stopAllAlertEffects(context: Context) {
+    val appCtx = context.applicationContext
+    val runStop: () -> Unit = {
+      activePlayToken++
+      stopAlertSoundOnly(appCtx)
+      stopVibration(appCtx)
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      runStop()
+    } else {
+      mainHandler.post(runStop)
+    }
+  }
+
+  fun previewSoundBriefly(context: Context, soundId: String) {
+    playAlertSound(
+      context = context,
+      soundIdOverride = soundId,
+      loop = false,
+      maxDurationMs = 2800L,
+      withVibration = false
+    )
+  }
+
+  fun ensureChannel(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+      if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+
+      val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+      val audioAttrs = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ALARM)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        .build()
+
+      val channel = NotificationChannel(
+        CHANNEL_ID,
+        "待办与吃药强提醒",
+        NotificationManager.IMPORTANCE_HIGH
+      ).apply {
+        description = "QuickTodo 定时与吃药提醒（支持响铃、震动与锁屏亮屏弹窗）"
+        enableVibration(true)
+        vibrationPattern = longArrayOf(0, 400, 220, 400)
+        enableLights(true)
+        setSound(soundUri, audioAttrs)
+        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        setShowBadge(true)
+      }
+      nm.createNotificationChannel(channel)
+    }
+  }
+
+  private fun stableId(rawId: String): Int {
+    var hash = 2166136261L
+    for (b in rawId.toByteArray(Charsets.UTF_8)) {
+      hash = hash xor (b.toLong() and 0xffL)
+      hash = (hash * 16777619L) and 0xffffffffL
+    }
+    val positive = (hash and 0x7fffffffL).toInt()
+    return if (positive < 1000) positive + 1000 else positive
+  }
+
+  private fun buildReceiverPendingIntent(
+    context: Context,
+    notifId: Int,
+    todoId: String,
+    title: String,
+    body: String,
+    repeatRule: String,
+    slot: String,
+    dosage: String,
+    triggerAtMs: Long
+  ): PendingIntent {
+    val intent = Intent(context, ReminderAlarmReceiver::class.java).apply {
+      action = "com.quicktodo.app.ACTION_REMINDER_$notifId"
+      putExtra(EXTRA_NOTIF_ID, notifId)
+      putExtra(EXTRA_TODO_ID, todoId)
+      putExtra(EXTRA_TITLE, title)
+      putExtra(EXTRA_BODY, body)
+      putExtra(EXTRA_REPEAT_RULE, repeatRule)
+      putExtra(EXTRA_SLOT, slot)
+      putExtra(EXTRA_DOSAGE, dosage)
+      putExtra(EXTRA_TRIGGER_MS, triggerAtMs)
+    }
+    val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    return PendingIntent.getBroadcast(context, notifId, intent, flags)
+  }
+
+  private fun buildShowAppPendingIntent(context: Context, notifId: Int): PendingIntent {
+    val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
+      ?: Intent(context, MainActivity::class.java)
+    launchIntent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+    val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    return PendingIntent.getActivity(context, notifId, launchIntent, flags)
+  }
+
+  private fun buildStopSoundPendingIntent(context: Context, notifId: Int): PendingIntent {
+    val intent = Intent(context, ReminderStopSoundReceiver::class.java).apply {
+      action = "com.quicktodo.app.ACTION_STOP_SOUND_$notifId"
+      putExtra(EXTRA_NOTIF_ID, notifId)
+    }
+    val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    return PendingIntent.getBroadcast(context, notifId + 70000, intent, flags)
+  }
+
+  fun buildAlarmNotification(
+    context: Context,
+    notifId: Int,
+    todoId: String,
+    title: String,
+    body: String,
+    slot: String,
+    dosage: String,
+    silentChannel: Boolean
+  ): Notification {
+    ensureChannel(context)
+    val alertIntent = Intent(context, ReminderAlertActivity::class.java).apply {
+      flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+        Intent.FLAG_ACTIVITY_SINGLE_TOP
+      putExtra(EXTRA_NOTIF_ID, notifId)
+      putExtra(EXTRA_TODO_ID, todoId)
+      putExtra(EXTRA_TITLE, title)
+      putExtra(EXTRA_BODY, body)
+      putExtra(EXTRA_SLOT, slot)
+      putExtra(EXTRA_DOSAGE, dosage)
+    }
+    val fullScreenPendingIntent = PendingIntent.getActivity(
+      context,
+      notifId + 50000,
+      alertIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+
+    val openIntent = buildShowAppPendingIntent(context, notifId)
+    val stopIntent = buildStopSoundPendingIntent(context, notifId)
+
+    val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+      .setSmallIcon(R.mipmap.ic_launcher)
+      .setContentTitle(title)
+      .setContentText(body)
+      .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+      .setPriority(NotificationCompat.PRIORITY_MAX)
+      .setCategory(NotificationCompat.CATEGORY_ALARM)
+      .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+      .setAutoCancel(true)
+      .setContentIntent(openIntent)
+      .setDeleteIntent(stopIntent)
+      .setFullScreenIntent(fullScreenPendingIntent, true)
+
+    if (silentChannel) {
+      builder.setSilent(true)
+    }
+    return builder.build()
+  }
+
+  @SuppressLint("MissingPermission")
+  fun scheduleSingleAlarm(
+    context: Context,
+    notifId: Int,
+    todoId: String,
+    title: String,
+    body: String,
+    repeatRule: String,
+    slot: String,
+    dosage: String,
+    triggerAtMs: Long
+  ): String {
+    ensureChannel(context)
+    val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+    val operation = buildReceiverPendingIntent(
+      context,
+      notifId,
+      todoId,
+      title,
+      body,
+      repeatRule,
+      slot,
+      dosage,
+      triggerAtMs
+    )
+    val showIntent = buildShowAppPendingIntent(context, notifId)
+
+    return try {
+      val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        alarmManager.canScheduleExactAlarms()
+      } else {
+        true
+      }
+
+      if (canExact) {
+        val info = AlarmManager.AlarmClockInfo(triggerAtMs, showIntent)
+        alarmManager.setAlarmClock(info, operation)
+        "alarmClock"
+      } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, operation)
+        "allowWhileIdle"
+      } else {
+        alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAtMs, operation)
+        "standard"
+      }
+    } catch (_: SecurityException) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, operation)
+      } else {
+        alarmManager.set(AlarmManager.RTC_WAKEUP, triggerAtMs, operation)
+      }
+      "fallback"
+    }
+  }
+
+  private fun cancelSingleAlarm(context: Context, notifId: Int) {
+    val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+    val intent = Intent(context, ReminderAlarmReceiver::class.java).apply {
+      action = "com.quicktodo.app.ACTION_REMINDER_$notifId"
+    }
+    val flags = PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
+    val existing = PendingIntent.getBroadcast(context, notifId, intent, flags)
+    if (existing != null) {
+      alarmManager.cancel(existing)
+      existing.cancel()
+    }
+  }
+
+  fun computeNextRepeatMs(baseMs: Long, repeatRule: String): Long? {
+    if (repeatRule.isEmpty()) return null
+    val now = System.currentTimeMillis()
+    val cal = Calendar.getInstance().apply {
+      timeInMillis = if (baseMs > 0L) baseMs else now
+    }
+    for (step in 0 until 400) {
+      when (repeatRule) {
+        "daily" -> cal.add(Calendar.DAY_OF_YEAR, 1)
+        "weekdays" -> {
+          cal.add(Calendar.DAY_OF_YEAR, 1)
+          while (
+            cal.get(Calendar.DAY_OF_WEEK) == Calendar.SATURDAY ||
+            cal.get(Calendar.DAY_OF_WEEK) == Calendar.SUNDAY
+          ) {
+            cal.add(Calendar.DAY_OF_YEAR, 1)
+          }
+        }
+        "weekly" -> cal.add(Calendar.DAY_OF_YEAR, 7)
+        "monthly" -> cal.add(Calendar.MONTH, 1)
+        else -> return null
+      }
+      if (cal.timeInMillis > now + 1000L) {
+        return cal.timeInMillis
+      }
+    }
+    return null
+  }
+
+  private fun computeNextSlotTriggerMs(
+    slotHHMM: String,
+    repeatRule: String,
+    anchorMs: Long,
+    skipToday: Boolean
+  ): Long? {
+    val parts = slotHHMM.split(":")
+    if (parts.size != 2) return null
+    val hh = parts[0].toIntOrNull() ?: return null
+    val mm = parts[1].toIntOrNull() ?: return null
+
+    val now = System.currentTimeMillis()
+    val todayCal = Calendar.getInstance()
+    val anchorCal = if (anchorMs > 0L) {
+      Calendar.getInstance().apply { timeInMillis = anchorMs }
+    } else {
+      null
+    }
+
+    val rule = if (repeatRule.isEmpty()) "daily" else repeatRule
+    val startOffset = if (skipToday) 1 else 0
+
+    for (dayOffset in startOffset until 400) {
+      val cand = (todayCal.clone() as Calendar).apply {
+        add(Calendar.DAY_OF_YEAR, dayOffset)
+        set(Calendar.HOUR_OF_DAY, hh)
+        set(Calendar.MINUTE, mm)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+      }
+      if (cand.timeInMillis <= now + 1000L) continue
+
+      val matches = when (rule) {
+        "daily" -> true
+        "weekdays" -> {
+          val dow = cand.get(Calendar.DAY_OF_WEEK)
+          dow != Calendar.SATURDAY && dow != Calendar.SUNDAY
+        }
+        "weekly" -> anchorCal == null || cand.get(Calendar.DAY_OF_WEEK) == anchorCal.get(Calendar.DAY_OF_WEEK)
+        "monthly" -> anchorCal == null || cand.get(Calendar.DAY_OF_MONTH) == anchorCal.get(Calendar.DAY_OF_MONTH)
+        else -> true
+      }
+      if (matches) return cand.timeInMillis
+    }
+    return null
+  }
+
+  fun syncAllFromJson(context: Context, itemsJson: String): Int {
+    ensureChannel(context)
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    val oldJson = prefs.getString(KEY_ALARMS_JSON, "[]") ?: "[]"
+    try {
+      val oldArr = JSONArray(oldJson)
+      for (i in 0 until oldArr.length()) {
+        val obj = oldArr.optJSONObject(i) ?: continue
+        val oldId = obj.optInt("notifId", -1)
+        if (oldId > 0) cancelSingleAlarm(context, oldId)
+      }
+    } catch (_: Exception) {
+    }
+
+    val now = System.currentTimeMillis()
+    val saved = JSONArray()
+    var count = 0
+
+    try {
+      val arr = JSONArray(itemsJson)
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val id = obj.optString("id", "")
+        val todoIdCsv = obj.optString("todoIdCsv", "").trim()
+        val checkinTargetId = if (todoIdCsv.isNotEmpty()) todoIdCsv else id
+        val title = obj.optString("title", "").trim()
+        val customBody = obj.optString("body", "").trim()
+        val note = obj.optString("note", "").trim()
+        val dosage = obj.optString("dosage", "").trim()
+        val repeatRule = obj.optString("repeatRule", "").trim()
+        val anchorMs = obj.optLong("triggerAtMs", 0L)
+        val dailyTimes = obj.optJSONArray("dailyTimes")
+        if (id.isEmpty() || title.isEmpty()) continue
+
+        val head = if (dosage.isEmpty()) title else "$title · $dosage"
+
+        if (dailyTimes != null && dailyTimes.length() > 0) {
+          val checkedToday = HashSet<String>()
+          val checkedArr = obj.optJSONArray("checkedTodaySlots")
+          if (checkedArr != null) {
+            for (k in 0 until checkedArr.length()) {
+              checkedToday.add(checkedArr.optString(k, ""))
+            }
+          }
+          val effRule = if (repeatRule.isEmpty()) "daily" else repeatRule
+
+          for (j in 0 until dailyTimes.length()) {
+            val slot = dailyTimes.optString(j, "").trim()
+            if (slot.isEmpty()) continue
+            val nextMs = computeNextSlotTriggerMs(
+              slot,
+              effRule,
+              anchorMs,
+              skipToday = checkedToday.contains(slot)
+            ) ?: continue
+
+            val notifId = stableId("$id#$slot")
+            val notifTitle = if (customBody.isNotEmpty()) title else "💊 QuickTodo 吃药提醒"
+            val body = if (customBody.isNotEmpty()) {
+              customBody
+            } else if (note.isEmpty()) {
+              "$head（$slot）"
+            } else {
+              "$head（$slot）\n$note"
+            }
+            scheduleSingleAlarm(
+              context,
+              notifId,
+              checkinTargetId,
+              notifTitle,
+              body,
+              effRule,
+              slot,
+              dosage,
+              nextMs
+            )
+
+            saved.put(
+              JSONObject().apply {
+                put("notifId", notifId)
+                put("id", checkinTargetId)
+                put("title", notifTitle)
+                put("body", body)
+                put("repeatRule", effRule)
+                put("slot", slot)
+                put("dosage", dosage)
+                put("triggerAtMs", nextMs)
+              }
+            )
+            count++
+          }
+        } else {
+          var triggerAtMs = anchorMs
+          if (triggerAtMs <= 0L) continue
+          if (triggerAtMs <= now) {
+            if (repeatRule.isNotEmpty()) {
+              triggerAtMs = computeNextRepeatMs(triggerAtMs, repeatRule) ?: continue
+            } else {
+              continue
+            }
+          }
+
+          val notifId = stableId(id)
+          val body = if (note.isEmpty()) head else "$head\n$note"
+          scheduleSingleAlarm(
+            context,
+            notifId,
+            id,
+            "⏰ QuickTodo 提醒",
+            body,
+            repeatRule,
+            "",
+            dosage,
+            triggerAtMs
+          )
+
+          saved.put(
+            JSONObject().apply {
+              put("notifId", notifId)
+              put("id", id)
+              put("title", "⏰ QuickTodo 提醒")
+              put("body", body)
+              put("repeatRule", repeatRule)
+              put("slot", "")
+              put("dosage", dosage)
+              put("triggerAtMs", triggerAtMs)
+            }
+          )
+          count++
+        }
+      }
+    } catch (_: Exception) {
+    }
+
+    prefs.edit().putString(KEY_ALARMS_JSON, saved.toString()).apply()
+    return count
+  }
+
+  fun updateSavedAlarmTime(context: Context, notifId: Int, nextTriggerMs: Long) {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val raw = prefs.getString(KEY_ALARMS_JSON, "[]") ?: "[]"
+    try {
+      val arr = JSONArray(raw)
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        if (obj.optInt("notifId", -1) == notifId) {
+          obj.put("triggerAtMs", nextTriggerMs)
+          break
+        }
+      }
+      prefs.edit().putString(KEY_ALARMS_JSON, arr.toString()).apply()
+    } catch (_: Exception) {
+    }
+  }
+
+  fun restoreSavedAlarms(context: Context) {
+    ensureChannel(context)
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val raw = prefs.getString(KEY_ALARMS_JSON, "[]") ?: "[]"
+    val now = System.currentTimeMillis()
+    try {
+      val arr = JSONArray(raw)
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val notifId = obj.optInt("notifId", -1)
+        val todoId = obj.optString("id", "")
+        val title = obj.optString("title", "⏰ QuickTodo 提醒")
+        val body = obj.optString("body", "")
+        val repeatRule = obj.optString("repeatRule", "")
+        val slot = obj.optString("slot", "")
+        val dosage = obj.optString("dosage", "")
+        var triggerAtMs = obj.optLong("triggerAtMs", 0L)
+        if (notifId <= 0 || body.isEmpty() || triggerAtMs <= 0L) continue
+        if (triggerAtMs <= now) {
+          if (repeatRule.isNotEmpty()) {
+            triggerAtMs = computeNextRepeatMs(triggerAtMs, repeatRule) ?: continue
+            obj.put("triggerAtMs", triggerAtMs)
+          } else {
+            continue
+          }
+        }
+        scheduleSingleAlarm(context, notifId, todoId, title, body, repeatRule, slot, dosage, triggerAtMs)
+      }
+      prefs.edit().putString(KEY_ALARMS_JSON, arr.toString()).apply()
+    } catch (_: Exception) {
+    }
+  }
+
+  fun recordPendingCheckin(context: Context, todoIdOrCsv: String, slot: String) {
+    if (todoIdOrCsv.isEmpty() || slot.isEmpty()) return
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val raw = prefs.getString(KEY_PENDING_CHECKINS, "[]") ?: "[]"
+    val now = Date()
+    val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)
+    val checkedAt = SimpleDateFormat("HH:mm", Locale.US).format(now)
+
+    val arr = try {
+      JSONArray(raw)
+    } catch (_: Exception) {
+      JSONArray()
+    }
+    for (part in todoIdOrCsv.split(",")) {
+      val singleId = part.trim()
+      if (singleId.isEmpty()) continue
+      arr.put(
+        JSONObject().apply {
+          put("todoId", singleId)
+          put("dateKey", dateKey)
+          put("slot", slot)
+          put("checkedAt", checkedAt)
+        }
+      )
+    }
+    prefs.edit().putString(KEY_PENDING_CHECKINS, arr.toString()).apply()
+  }
+
+  fun consumePendingCheckinsJson(context: Context): String {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val raw = prefs.getString(KEY_PENDING_CHECKINS, "[]") ?: "[]"
+    if (raw != "[]") {
+      prefs.edit().putString(KEY_PENDING_CHECKINS, "[]").apply()
+    }
+    return raw
+  }
+
+  @Suppress("DEPRECATION")
+  fun wakeScreenBriefly(context: Context) {
+    try {
+      val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+      val flags = PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+        PowerManager.ACQUIRE_CAUSES_WAKEUP or
+        PowerManager.ON_AFTER_RELEASE
+      val wl = pm.newWakeLock(flags, "QuickTodo:ReminderWake")
+      wl.setReferenceCounted(false)
+      wl.acquire(7000L)
+    } catch (_: Exception) {
+    }
+  }
+
+  fun dispatchAlarmAlert(
+    context: Context,
+    notifId: Int,
+    todoId: String,
+    title: String,
+    body: String,
+    slot: String,
+    dosage: String
+  ) {
+    wakeScreenBriefly(context)
+
+    // Prefer ForegroundService (exempted for setAlarmClock exact alarms!) so ColorOS never
+    // freezes/mutes background MediaPlayer playback when BroadcastReceiver returns.
+    try {
+      val svcIntent = Intent(context, ReminderPlaybackService::class.java).apply {
+        putExtra(EXTRA_NOTIF_ID, notifId)
+        putExtra(EXTRA_TODO_ID, todoId)
+        putExtra(EXTRA_TITLE, title)
+        putExtra(EXTRA_BODY, body)
+        putExtra(EXTRA_SLOT, slot)
+        putExtra(EXTRA_DOSAGE, dosage)
+      }
+      ContextCompat.startForegroundService(context, svcIntent)
+      return
+    } catch (_: Exception) {
+    }
+
+    // Fallback if ForegroundService start is ever denied: let SystemUI play channel sound too!
+    playAlertSound(context, loop = false, maxDurationMs = 5500L, withVibration = true)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      val granted = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.POST_NOTIFICATIONS
+      ) == PackageManager.PERMISSION_GRANTED
+      if (!granted) return
+    }
+    val notif = buildAlarmNotification(
+      context, notifId, todoId, title, body, slot, dosage, silentChannel = false
+    )
+    NotificationManagerCompat.from(context).notify(notifId, notif)
+  }
+}
+
+class ReminderPlaybackService : Service() {
+  override fun onBind(intent: Intent?): IBinder? = null
+
+  override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    val notifId = intent?.getIntExtra(ReminderAlarmHelper.EXTRA_NOTIF_ID, 9999) ?: 9999
+    val todoId = intent?.getStringExtra(ReminderAlarmHelper.EXTRA_TODO_ID) ?: ""
+    val title = intent?.getStringExtra(ReminderAlarmHelper.EXTRA_TITLE) ?: "⏰ QuickTodo 提醒"
+    val body = intent?.getStringExtra(ReminderAlarmHelper.EXTRA_BODY) ?: "你有一条待办提醒到点了"
+    val slot = intent?.getStringExtra(ReminderAlarmHelper.EXTRA_SLOT) ?: ""
+    val dosage = intent?.getStringExtra(ReminderAlarmHelper.EXTRA_DOSAGE) ?: ""
+
+    val notification = ReminderAlarmHelper.buildAlarmNotification(
+      this,
+      notifId,
+      todoId,
+      title,
+      body,
+      slot,
+      dosage,
+      silentChannel = true
+    )
+
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        startForeground(
+          notifId,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        )
+      } else {
+        startForeground(notifId, notification)
+      }
+    } catch (_: Exception) {
+      NotificationManagerCompat.from(this).notify(notifId, notification)
+    }
+
+    // Play the chosen sound synchronously inside the live ForegroundService so it is never frozen!
+    ReminderAlarmHelper.playAlertSound(
+      context = applicationContext,
+      loop = false,
+      maxDurationMs = 6000L,
+      withVibration = true,
+      onDone = {
+        detachAndStop()
+      }
+    )
+
+    return START_NOT_STICKY
+  }
+
+  private fun detachAndStop() {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        stopForeground(STOP_FOREGROUND_DETACH)
+      } else {
+        @Suppress("DEPRECATION")
+        stopForeground(false)
+      }
+    } catch (_: Exception) {
+    }
+    stopSelf()
+  }
+}
+
+class ReminderAlarmReceiver : BroadcastReceiver() {
+  override fun onReceive(context: Context, intent: Intent) {
+    val notifId = intent.getIntExtra(ReminderAlarmHelper.EXTRA_NOTIF_ID, 9999)
+    val todoId = intent.getStringExtra(ReminderAlarmHelper.EXTRA_TODO_ID) ?: ""
+    val title = intent.getStringExtra(ReminderAlarmHelper.EXTRA_TITLE) ?: "⏰ QuickTodo 提醒"
+    val body = intent.getStringExtra(ReminderAlarmHelper.EXTRA_BODY) ?: "你有一条待办提醒到点了"
+    val repeatRule = intent.getStringExtra(ReminderAlarmHelper.EXTRA_REPEAT_RULE) ?: ""
+    val slot = intent.getStringExtra(ReminderAlarmHelper.EXTRA_SLOT) ?: ""
+    val dosage = intent.getStringExtra(ReminderAlarmHelper.EXTRA_DOSAGE) ?: ""
+    val triggerMs = intent.getLongExtra(ReminderAlarmHelper.EXTRA_TRIGGER_MS, System.currentTimeMillis())
+
+    ReminderAlarmHelper.dispatchAlarmAlert(context, notifId, todoId, title, body, slot, dosage)
+
+    if (repeatRule.isNotEmpty()) {
+      val nextMs = ReminderAlarmHelper.computeNextRepeatMs(triggerMs, repeatRule)
+      if (nextMs != null) {
+        ReminderAlarmHelper.scheduleSingleAlarm(
+          context,
+          notifId,
+          todoId,
+          title,
+          body,
+          repeatRule,
+          slot,
+          dosage,
+          nextMs
+        )
+        ReminderAlarmHelper.updateSavedAlarmTime(context, notifId, nextMs)
+      }
+    }
+  }
+}
+
+class ReminderStopSoundReceiver : BroadcastReceiver() {
+  override fun onReceive(context: Context, intent: Intent) {
+    ReminderAlarmHelper.stopAllAlertEffects(context)
+    try {
+      context.stopService(Intent(context, ReminderPlaybackService::class.java))
+    } catch (_: Exception) {
+    }
+  }
+}
+
+class ReminderBootReceiver : BroadcastReceiver() {
+  override fun onReceive(context: Context, intent: Intent) {
+    val action = intent.action ?: return
+    if (
+      action == Intent.ACTION_BOOT_COMPLETED ||
+      action == Intent.ACTION_MY_PACKAGE_REPLACED ||
+      action == "android.intent.action.QUICKBOOT_POWERON"
+    ) {
+      ReminderAlarmHelper.restoreSavedAlarms(context)
+    }
+  }
+}
