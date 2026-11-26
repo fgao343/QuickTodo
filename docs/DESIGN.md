@@ -109,6 +109,7 @@ QuickTodo 是一款基于 **Tauri 2.0（Rust 后端 + TypeScript/HTML/CSS 共享
   - 到点时通过 `PowerManager` 短暂亮屏并拉起高优先级通知渠道 `quicktodo_alarm_reminders_v4`（走 `USAGE_ALARM` 闹钟音频通道 + 强震动）的 `setFullScreenIntent` → **`ReminderAlertActivity.kt`**（`showWhenLocked="true"`、`turnScreenOn="true"`）全屏弹窗，使用 `MediaPlayer`（`USAGE_ALARM` + `TYPE_ALARM` 循环响铃 30 秒，点按钮立停）与持续节奏震动，即使手机普通通知调低/静音也能响起。
   - 用户在锁屏点击 **「✓ 全部已服 / 一键打卡」** 时，`recordPendingCheckin` 拆分 `todoIdCsv` 将所有对应药品 ID 写入 `SharedPreferences`；App 下次回到前台（`visibilitychange` / 启动时）自动调用 `apply_pending_checkins` 落盘并触发 WebDAV 自动同步。
 - **ColorOS 等国产系统建议放行权限**：通知与锁屏通知、锁屏全屏弹窗 (`USE_FULL_SCREEN_INTENT`)、耗电管理 → 后台无限制。
+- **系统返回手势支持**：`MainActivity.kt` 覆写 `handleBackNavigation = false` 并注册 `OnBackPressedCallback`，将侧滑/按键返回转发给前端 `window.__quicktodoHandleBack()` 按层退出（提醒弹窗 → 吃药管理/标签管理/设置/预览/回收站弹窗 → 详情页内改名/加标签/编辑模式 → 详情阅读页 → 日历视图 → 清空搜索 → 返回「全部」视图），到达主页根视图时通过 `moveTaskToBack(true)` 平滑退居后台，避免误退应用。
 
 ---
 

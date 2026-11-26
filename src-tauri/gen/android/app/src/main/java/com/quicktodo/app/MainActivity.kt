@@ -13,18 +13,42 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.core.app.NotificationManagerCompat
 
 class MainActivity : TauriActivity() {
+  override val handleBackNavigation: Boolean = false
+  private var appWebView: WebView? = null
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+
+    onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+      override fun handleOnBackPressed() {
+        val wv = appWebView
+        if (wv == null) {
+          moveTaskToBack(true)
+          return
+        }
+        wv.evaluateJavascript(
+          "(function(){ return typeof window.__quicktodoHandleBack === 'function' ? window.__quicktodoHandleBack() : false; })()"
+        ) { result ->
+          if (result?.trim() != "true") {
+            runOnUiThread {
+              moveTaskToBack(true)
+            }
+          }
+        }
+      }
+    })
   }
 
   @SuppressLint("JavascriptInterface")
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
+    appWebView = webView
     webView.addJavascriptInterface(AndroidSettingsBridge(this), "QuickTodoAndroid")
   }
 }

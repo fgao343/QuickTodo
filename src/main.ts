@@ -4861,6 +4861,85 @@ async function drainAndroidPendingCheckins() {
   }
 }
 
+function handleAndroidBack(): boolean {
+  if (state.showQuickReminderPopover) {
+    state.showQuickReminderPopover = false;
+    render();
+    return true;
+  }
+  if (state.medManager) {
+    state.medManager = null;
+    render();
+    return true;
+  }
+  if (state.renamingTag) {
+    state.renamingTag = null;
+    state.confirmDeleteTag = false;
+    render();
+    return true;
+  }
+  if (state.showSettings) {
+    if (state.showWebDavImportBox) {
+      state.showWebDavImportBox = false;
+      render();
+      return true;
+    }
+    state.showSettings = false;
+    state.settingsDraft = null;
+    applyTheme(state.settings.theme);
+    androidSettings.setReminderSound(state.settings.reminderSound || "chime");
+    render();
+    return true;
+  }
+  if (state.showMarkdown) {
+    state.showMarkdown = false;
+    render();
+    return true;
+  }
+  if (state.showTrash) {
+    state.showTrash = false;
+    render();
+    return true;
+  }
+  if (state.editingId) {
+    if (state.detailEditingTag) {
+      state.detailEditingTag = null;
+    } else if (state.detailTagPickerOpen) {
+      state.detailTagPickerOpen = false;
+    } else if (state.detailMode === "edit") {
+      state.detailMode = "view";
+      state.detailMetaPanel = "none";
+      state.editDraft = null;
+    } else {
+      state.editingId = null;
+      state.detailMetaPanel = "none";
+      state.editDraft = null;
+    }
+    render();
+    return true;
+  }
+  if (state.viewMode === "calendar") {
+    state.viewMode = "list";
+    render();
+    return true;
+  }
+  if (state.searchQuery) {
+    state.searchQuery = "";
+    render();
+    return true;
+  }
+  if (state.selectedTag !== "__all__") {
+    state.selectedTag = "__all__";
+    render();
+    return true;
+  }
+  return false;
+}
+
+(
+  window as unknown as { __quicktodoHandleBack?: () => boolean }
+).__quicktodoHandleBack = handleAndroidBack;
+
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !state.platform.isDesktop) {
     void drainAndroidPendingCheckins();
