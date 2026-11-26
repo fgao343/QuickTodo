@@ -272,6 +272,8 @@ pub fn run() {
             commands::delete_trash_item,
             commands::clear_trash,
             commands::reorder_todos,
+            commands::rename_tag,
+            commands::delete_tag,
             commands::snooze_reminder,
             commands::get_markdown_preview,
             commands::get_settings,

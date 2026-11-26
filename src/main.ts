@@ -15,9 +15,13 @@ import {
   escapeHtml,
   formatClockTime,
   formatHHMM,
+  formatNotePreview,
   formatReminderLabel,
+  formatShortDateTime,
   fromLocalDatetimeInput,
   presetReminderIso,
+  renderInlineMarkdown,
+  renderMarkdownHtml,
   repeatRuleText,
   toDateKey,
   toLocalDatetimeInput,
@@ -42,6 +46,16 @@ interface MedManagerState {
   expandedKey: string | null;
 }
 
+interface TodoEditDraft {
+  title: string;
+  note: string;
+  tags: string[];
+  newTagInput: string;
+  remLocal: string;
+  repeatRule: string;
+  isPinned: boolean;
+}
+
 interface UIState {
   platform: PlatformInfo;
   settings: AppSettings;
@@ -62,6 +76,13 @@ interface UIState {
   quickRepeatRule: RepeatRule;
   showQuickReminderPopover: boolean;
   editingId: string | null;
+  detailMode: "view" | "edit";
+  detailMetaPanel: "none" | "tags" | "reminder";
+  detailTagPickerOpen: boolean;
+  detailEditingTag: string | null;
+  editDraft: TodoEditDraft | null;
+  renamingTag: string | null;
+  confirmDeleteTag: boolean;
   showSettings: boolean;
   settingsTab: "general" | "reminder" | "sync";
   settingsDraft: AppSettings | null;
@@ -76,6 +97,7 @@ interface UIState {
   activeReminder: TodoItem | null;
   activeMedReminder: MedReminderPayload | null;
   webdavTestMsg: string;
+  showWebDavImportBox: boolean;
 }
 
 const initToday = new Date();
@@ -114,6 +136,13 @@ const state: UIState = {
   quickRepeatRule: null,
   showQuickReminderPopover: false,
   editingId: null,
+  detailMode: "view",
+  detailMetaPanel: "none",
+  detailTagPickerOpen: false,
+  detailEditingTag: null,
+  editDraft: null,
+  renamingTag: null,
+  confirmDeleteTag: false,
   showSettings: false,
   settingsTab: "general",
   settingsDraft: null,
@@ -128,12 +157,18 @@ const state: UIState = {
   activeReminder: null,
   activeMedReminder: null,
   webdavTestMsg: "",
+  showWebDavImportBox: false,
 };
 
 let toastTimer: number | null = null;
 let autoSyncDebounce: number | null = null;
 let periodicSyncTimer: number | null = null;
 let draggedId: string | null = null;
+let lastChipClickTag = "";
+let lastChipClickAt = 0;
+let detailAnimateIn = false;
+let copiedTodoId: string | null = null;
+let copiedTodoTimer: number | null = null;
 let sharedAudioCtx: AudioContext | null = null;
 
 function ensureAudioContext(): AudioContext | null {
@@ -321,8 +356,46 @@ function syncAndroidAlarms() {
   }
 }
 
+function reconcileActiveReminderBanners() {
+  if (state.activeMedReminder) {
+    const { dateKey, slot, meds } = state.activeMedReminder;
+    const todayKey = toDateKey(new Date());
+    if (dateKey < todayKey) {
+      state.activeMedReminder = null;
+    } else {
+      const remaining: MedicationPlan[] = [];
+      for (const oldMed of meds) {
+        const fresh = state.medications.find((m) => m.id === oldMed.id);
+        if (
+          fresh &&
+          fresh.enabled &&
+          fresh.dailyTimes.includes(slot) &&
+          !fresh.checkins?.[dateKey]?.[slot]
+        ) {
+          remaining.push(fresh);
+        }
+      }
+      state.activeMedReminder =
+        remaining.length > 0 ? { dateKey, slot, meds: remaining } : null;
+    }
+  }
+
+  if (state.activeReminder) {
+    const fresh = state.todos.find((t) => t.id === state.activeReminder?.id);
+    if (!fresh || fresh.isCompleted || fresh.isDeleted) {
+      state.activeReminder = null;
+    } else if (fresh.reminderAt) {
+      const targetMs = Date.parse(fresh.reminderAt);
+      if (!Number.isNaN(targetMs) && targetMs > Date.now() + 5000) {
+        state.activeReminder = null;
+      }
+    }
+  }
+}
+
 function setTodosAndSyncAlarms(next: TodoItem[]) {
   state.todos = next;
+  reconcileActiveReminderBanners();
   syncAndroidAlarms();
 }
 
@@ -332,6 +405,7 @@ function setMedsAndSyncAlarms(next: MedicationPlan[], checkAutoCollapse = false)
     prevGroups.length > 0 && prevGroups.every((g) => g.allDone);
 
   state.medications = next;
+  reconcileActiveReminderBanners();
   syncAndroidAlarms();
 
   if (checkAutoCollapse) {
@@ -510,7 +584,7 @@ async function triggerSync(silent: boolean) {
   try {
     const resp = await api.syncNow();
     state.todos = resp.items;
-    setMedsAndSyncAlarms(resp.medications, false);
+    setMedsAndSyncAlarms(resp.medications, true);
     state.syncStatusText = `已同步 ${formatClockTime(resp.result.syncedAt)}`;
     if (!silent || resp.result.markdownImported) {
       showToast(resp.result.message);
@@ -710,6 +784,55 @@ async function handleToggleComplete(id: string) {
   }
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}
+
+async function handleCopyTodoText(id: string) {
+  const item = state.todos.find((t) => t.id === id);
+  if (!item) return;
+  const text = item.note?.trim()
+    ? `${item.title}\n\n${item.note}`
+    : item.title;
+  const ok = await copyTextToClipboard(text);
+  if (!ok) {
+    showToast("复制失败，请手动选中复制");
+    return;
+  }
+  copiedTodoId = id;
+  if (copiedTodoTimer !== null) {
+    window.clearTimeout(copiedTodoTimer);
+  }
+  render();
+  showToast("已复制全部文本");
+  copiedTodoTimer = window.setTimeout(() => {
+    copiedTodoTimer = null;
+    if (copiedTodoId === id) {
+      copiedTodoId = null;
+      render();
+    }
+  }, 1200);
+}
+
 async function handleTogglePin(id: string) {
   try {
     setTodosAndSyncAlarms(await api.togglePin(id));
@@ -717,6 +840,127 @@ async function handleTogglePin(id: string) {
     scheduleAutoSync();
   } catch (err) {
     showToast(String(err));
+  }
+}
+
+async function handleRemoveTodoTag(id: string, tag: string) {
+  const item = state.todos.find((t) => t.id === id);
+  if (!item) return;
+  const nextTags = item.tags.filter((t) => t !== tag);
+  if (nextTags.length === item.tags.length) return;
+  try {
+    setTodosAndSyncAlarms(
+      await api.updateTodo({
+        id: item.id,
+        title: item.title,
+        note: item.note,
+        isPinned: item.isPinned,
+        tags: nextTags,
+        reminderAt: item.reminderAt,
+        repeatRule: item.repeatRule ?? null,
+      })
+    );
+    render();
+    showToast(`已从该待办移除 #${tag}`);
+    scheduleAutoSync();
+  } catch (err) {
+    showToast(String(err));
+  }
+}
+
+async function handleAddTodoTags(id: string, rawInput: string): Promise<boolean> {
+  const item = state.todos.find((t) => t.id === id);
+  if (!item) return false;
+  const incoming = rawInput
+    .split(/[\s,，]+/)
+    .map((t) => t.replace(/^#/, "").trim())
+    .filter(Boolean);
+  if (incoming.length === 0) {
+    showToast("请输入标签名");
+    return false;
+  }
+  const nextTags = [...item.tags];
+  const added: string[] = [];
+  for (const t of incoming) {
+    if (!nextTags.some((x) => x.toLowerCase() === t.toLowerCase())) {
+      nextTags.push(t);
+      added.push(t);
+    }
+  }
+  if (added.length === 0) {
+    showToast("该待办已有此标签");
+    return false;
+  }
+  try {
+    setTodosAndSyncAlarms(
+      await api.updateTodo({
+        id: item.id,
+        title: item.title,
+        note: item.note,
+        isPinned: item.isPinned,
+        tags: nextTags,
+        reminderAt: item.reminderAt,
+        repeatRule: item.repeatRule ?? null,
+      })
+    );
+    render();
+    showToast(`已添加 ${added.map((t) => `#${t}`).join(" ")}`);
+    scheduleAutoSync();
+    return true;
+  } catch (err) {
+    showToast(String(err));
+    return false;
+  }
+}
+
+async function handleRenameTodoTag(
+  id: string,
+  oldTag: string,
+  rawNew: string
+): Promise<boolean> {
+  const item = state.todos.find((t) => t.id === id);
+  if (!item) return false;
+  const newTag = rawNew.trim().replace(/^#/, "");
+  if (!newTag) {
+    showToast("标签名称不能为空");
+    return false;
+  }
+  if (/[\s#]/.test(newTag)) {
+    showToast("标签名称不能包含空格或 #");
+    return false;
+  }
+  if (newTag === oldTag) {
+    state.detailEditingTag = null;
+    render();
+    return true;
+  }
+  const nextTags: string[] = [];
+  for (const t of item.tags) {
+    const candidate = t === oldTag ? newTag : t;
+    if (!nextTags.some((x) => x.toLowerCase() === candidate.toLowerCase())) {
+      nextTags.push(candidate);
+    }
+  }
+  try {
+    setTodosAndSyncAlarms(
+      await api.updateTodo({
+        id: item.id,
+        title: item.title,
+        note: item.note,
+        isPinned: item.isPinned,
+        tags: nextTags,
+        reminderAt: item.reminderAt,
+        repeatRule: item.repeatRule ?? null,
+      })
+    );
+    state.detailEditingTag = null;
+    render();
+    showToast(`已将此待办的 #${oldTag} 改为 #${newTag}`);
+    scheduleAutoSync();
+    return true;
+  } catch (err) {
+    showToast(String(err));
+    return false;
   }
 }
 
@@ -732,7 +976,14 @@ async function handleDelete(id: string) {
   const victim = state.todos.find((t) => t.id === id);
   try {
     setTodosAndSyncAlarms(await api.deleteTodo(id));
-    if (state.editingId === id) state.editingId = null;
+    if (state.editingId === id) {
+      state.editingId = null;
+      state.detailMode = "view";
+      state.detailMetaPanel = "none";
+      state.detailTagPickerOpen = false;
+      state.detailEditingTag = null;
+      state.editDraft = null;
+    }
     if (state.activeReminder?.id === id) state.activeReminder = null;
     await refreshTrash();
     render();
@@ -1273,9 +1524,15 @@ function renderTodoCard(item: TodoItem): string {
           ${item.tags
             .map(
               (t) =>
-                `<span class="tag-pill" data-action="filter-tag" data-tag="${escapeHtml(
+                `<span class="tag-pill has-rm" data-action="filter-tag" data-tag="${escapeHtml(
                   t
-                )}" title="点击筛选此标签">#${escapeHtml(t)}</span>`
+                )}" title="点击筛选此标签">#${escapeHtml(
+                  t
+                )}<button class="tag-pill-rm" data-action="remove-todo-tag" data-id="${escapeHtml(
+                  item.id
+                )}" data-tag="${escapeHtml(t)}" title="从此待办移除 #${escapeHtml(
+                  t
+                )}">×</button></span>`
             )
             .join("")}
           ${
@@ -1293,8 +1550,9 @@ function renderTodoCard(item: TodoItem): string {
         </div>`
       : "";
 
-  const noteHtml = item.note
-    ? `<div class="todo-note">${escapeHtml(item.note)}</div>`
+  const notePreview = formatNotePreview(item.note);
+  const noteHtml = notePreview
+    ? `<div class="todo-note">${escapeHtml(notePreview)}</div>`
     : "";
 
   return `
@@ -1317,11 +1575,17 @@ function renderTodoCard(item: TodoItem): string {
         title="${item.isCompleted ? "标记为未完成" : "标记完成"}"
       >${item.isCompleted ? icons.check : ""}</button>
       <div class="todo-body" data-action="edit" data-id="${escapeHtml(item.id)}">
-        <div class="todo-title">${escapeHtml(item.title)}</div>
+        <div class="todo-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
         ${noteHtml}
         ${metaHtml}
       </div>
       <div class="todo-actions">
+        <button
+          class="mini-btn ${copiedTodoId === item.id ? "copied" : ""}"
+          data-action="copy"
+          data-id="${escapeHtml(item.id)}"
+          title="复制全部文本"
+        >${copiedTodoId === item.id ? icons.check : icons.copy}</button>
         ${
           !item.isCompleted
             ? `<button
@@ -1343,82 +1607,443 @@ function renderTodoCard(item: TodoItem): string {
   `;
 }
 
+function makeTodoEditDraft(item: TodoItem): TodoEditDraft {
+  return {
+    title: item.title,
+    note: item.note,
+    tags: [...item.tags],
+    newTagInput: "",
+    remLocal: toLocalDatetimeInput(item.reminderAt),
+    repeatRule: item.repeatRule ?? "",
+    isPinned: item.isPinned,
+  };
+}
+
+function autoResizeDetailTitle(el: HTMLTextAreaElement | null) {
+  if (!el) return;
+  el.style.height = "auto";
+  const next = Math.min(el.scrollHeight, 132);
+  el.style.height = `${Math.max(44, next)}px`;
+  el.style.overflowY = el.scrollHeight > 132 ? "auto" : "hidden";
+}
+
+function captureEditDraftFromDom() {
+  if (!state.editDraft) return;
+  const titleEl = document.getElementById(
+    "edit-title"
+  ) as HTMLTextAreaElement | null;
+  const noteEl = document.getElementById(
+    "edit-note"
+  ) as HTMLTextAreaElement | null;
+  const tagsEl = document.getElementById(
+    "edit-tags"
+  ) as HTMLInputElement | null;
+  const remEl = document.getElementById(
+    "edit-reminder"
+  ) as HTMLInputElement | null;
+  const repEl = document.getElementById(
+    "edit-repeat"
+  ) as HTMLSelectElement | null;
+  if (titleEl) state.editDraft.title = titleEl.value;
+  if (noteEl) state.editDraft.note = noteEl.value;
+  if (tagsEl) state.editDraft.newTagInput = tagsEl.value;
+  if (remEl) state.editDraft.remLocal = remEl.value;
+  if (repEl) state.editDraft.repeatRule = repEl.value;
+}
+
+function openTodoDetail(
+  id: string,
+  mode: "view" | "edit" = "view",
+  metaPanel: "none" | "tags" | "reminder" = "none",
+  focusTarget: "title" | "note" | "tags" | "none" = "none"
+) {
+  const item = state.todos.find((t) => t.id === id);
+  if (!item) return;
+  if (!state.editingId) {
+    detailAnimateIn = true;
+  }
+  state.editingId = id;
+  state.detailMode = mode;
+  state.detailMetaPanel = metaPanel;
+  state.detailTagPickerOpen = false;
+  state.detailEditingTag = null;
+  state.editDraft = mode === "edit" ? makeTodoEditDraft(item) : null;
+  render();
+  if (mode === "edit") {
+    window.requestAnimationFrame(() => {
+      const titleEl = document.getElementById(
+        "edit-title"
+      ) as HTMLTextAreaElement | null;
+      autoResizeDetailTitle(titleEl);
+      if (focusTarget === "note") {
+        const noteEl = document.getElementById(
+          "edit-note"
+        ) as HTMLTextAreaElement | null;
+        if (noteEl) {
+          noteEl.focus();
+          const len = noteEl.value.length;
+          noteEl.setSelectionRange(len, len);
+        }
+      } else if (focusTarget === "tags") {
+        const tagsEl = document.getElementById(
+          "edit-tags"
+        ) as HTMLInputElement | null;
+        tagsEl?.focus();
+      } else if (focusTarget === "title" && titleEl) {
+        titleEl.focus();
+      }
+    });
+  }
+}
+
 function renderEditModal(): string {
   if (!state.editingId) return "";
   const item = state.todos.find((t) => t.id === state.editingId);
   if (!item) return "";
 
-  const remLocal = toLocalDatetimeInput(item.reminderAt);
-  return `
-    <div class="modal-backdrop" id="edit-backdrop">
-      <div class="modal">
-        <div class="modal-header">
-          <span>编辑待办</span>
-          <button class="icon-btn" id="close-edit-btn">${icons.close}</button>
+  const dragAttr = state.platform.isDesktop ? "data-tauri-drag-region" : "";
+
+  if (state.detailMode === "view") {
+    const rem = formatReminderLabel(item.reminderAt);
+    const repTxt = repeatRuleText(item.repeatRule);
+    const createdStr = formatShortDateTime(item.createdAt);
+    const updatedDiffMs =
+      new Date(item.updatedAt).getTime() - new Date(item.createdAt).getTime();
+    const updatedStr =
+      updatedDiffMs > 60_000 ? formatShortDateTime(item.updatedAt) : "";
+
+    const bodyHtml =
+      item.note && item.note.trim()
+        ? `<article class="detail-md-body">${renderMarkdownHtml(
+            item.note
+          )}</article>`
+        : `<div class="detail-empty-content" id="detail-empty-edit-trigger">暂无正文内容 — 点击补充细节、步骤或代码片段</div>`;
+
+    const activeEditTag =
+      state.detailEditingTag && item.tags.includes(state.detailEditingTag)
+        ? state.detailEditingTag
+        : null;
+    const availableTags = collectAllTags().filter(
+      (t) => !item.tags.some((cur) => cur.toLowerCase() === t.toLowerCase())
+    );
+    const tagPickerHtml = activeEditTag
+      ? `
+        <div class="detail-tag-picker" id="detail-rename-tag-panel">
+          <div class="detail-edit-label-row">
+            <span class="detail-edit-label">修改此待办的 #${escapeHtml(
+              activeEditTag
+            )}（仅影响当前待办）</span>
+            <button class="text-btn" id="detail-filter-tag-btn" style="color:var(--accent)">按此标签筛选</button>
+          </div>
+          <div class="detail-tag-picker-row">
+            <input
+              class="input"
+              id="detail-rename-tag-input"
+              value="${escapeHtml(activeEditTag)}"
+              placeholder="输入新标签名…"
+              autocomplete="off"
+            />
+            <button class="btn sm primary" id="detail-rename-tag-submit">确定</button>
+            <button class="btn sm" id="detail-rename-tag-cancel">取消</button>
+          </div>
         </div>
-        <div class="modal-body">
-          <div class="field">
-            <label>内容（可带 #标签）</label>
-            <input class="input" id="edit-title" value="${escapeHtml(item.title)}" />
+      `
+      : state.detailTagPickerOpen
+      ? `
+        <div class="detail-tag-picker" id="detail-tag-picker">
+          <div class="detail-tag-picker-row">
+            <input
+              class="input"
+              id="detail-add-tag-input"
+              placeholder="输入新标签名，回车添加…"
+              autocomplete="off"
+            />
+            <button class="btn sm primary" id="detail-add-tag-submit">添加</button>
+            <button class="btn sm" id="detail-add-tag-close">完成</button>
           </div>
-          <div class="field">
-            <label>备注</label>
-            <textarea class="textarea" id="edit-note" placeholder="补充细节、链接或想法…">${escapeHtml(
-              item.note
-            )}</textarea>
-          </div>
-          <div class="field">
-            <label>标签（空格或逗号分隔）</label>
-            <input class="input" id="edit-tags" value="${escapeHtml(
-              item.tags.join(" ")
-            )}" placeholder="例如：工作 想法" />
-          </div>
-          <div class="field">
-            <label>定时提醒</label>
-            <div class="row-wrap">
-              <button class="preset-btn" data-edit-preset="15m">15分钟后</button>
-              <button class="preset-btn" data-edit-preset="1h">1小时后</button>
-              <button class="preset-btn" data-edit-preset="today18">今天 18:00</button>
-              <button class="preset-btn" data-edit-preset="tomorrow9">明天 09:00</button>
-              <button class="preset-btn" data-edit-preset="clear">清除</button>
-            </div>
-            <input class="input" type="datetime-local" id="edit-reminder" value="${escapeHtml(
-              remLocal
-            )}" />
-          </div>
-          <div class="field">
-            <label>重复周期</label>
-            <select class="input" id="edit-repeat">
-              <option value="" ${!item.repeatRule ? "selected" : ""}>不重复</option>
-              <option value="daily" ${item.repeatRule === "daily" ? "selected" : ""}>每天</option>
-              <option value="weekdays" ${item.repeatRule === "weekdays" ? "selected" : ""}>工作日（周一至周五）</option>
-              <option value="weekly" ${item.repeatRule === "weekly" ? "selected" : ""}>每周</option>
-              <option value="monthly" ${item.repeatRule === "monthly" ? "selected" : ""}>每月</option>
-            </select>
-          </div>
-          <label class="switch-row">
-            <span>星标置顶此事项</span>
-            <input type="checkbox" id="edit-pinned" ${item.isPinned ? "checked" : ""} />
-          </label>
           ${
-            !item.isCompleted
-              ? `<div class="row">
-                  <span class="hint">调整顺序</span>
-                  <div class="row-wrap">
-                    <button class="btn sm" id="edit-move-up">上移</button>
-                    <button class="btn sm" id="edit-move-down">下移</button>
-                  </div>
+            availableTags.length > 0
+              ? `<div class="row-wrap">
+                  ${availableTags
+                    .map(
+                      (t) =>
+                        `<button class="unit-chip" data-detail-add-existing-tag="${escapeHtml(
+                          t
+                        )}">+ #${escapeHtml(t)}</button>`
+                    )
+                    .join("")}
                 </div>`
               : ""
           }
         </div>
-        <div class="modal-footer">
-          <button class="btn danger" id="edit-delete-btn">删除</button>
-          <div class="row-wrap">
-            <button class="btn" id="edit-cancel-btn">取消</button>
-            <button class="btn primary" id="edit-save-btn">保存</button>
+      `
+      : "";
+
+    const animCls = detailAnimateIn ? "animate-in" : "";
+
+    return `
+      <div class="detail-page ${animCls}" id="detail-page">
+        <header class="detail-topbar" ${dragAttr}>
+          <button class="detail-back-btn" id="close-edit-btn" title="返回清单 (Esc)">
+            ${icons.back}
+            <span>返回</span>
+          </button>
+          <div class="detail-topbar-actions">
+            <button
+              class="detail-pill-btn ${item.isCompleted ? "done" : ""}"
+              id="detail-toggle-btn"
+              title="${item.isCompleted ? "标记为未完成" : "标记完成"}"
+            >${item.isCompleted ? "✓ 已完成" : "✓ 完成"}</button>
+            <button
+              class="mini-btn ${copiedTodoId === item.id ? "copied" : ""}"
+              id="detail-copy-btn"
+              title="复制全部文本"
+            >${copiedTodoId === item.id ? icons.check : icons.copy}</button>
+            ${
+              !item.isCompleted
+                ? `<button
+                    class="mini-btn ${item.isPinned ? "starred" : ""}"
+                    id="detail-pin-btn"
+                    title="${item.isPinned ? "取消置顶" : "星标置顶"}"
+                  >${item.isPinned ? icons.starFilled : icons.star}</button>`
+                : ""
+            }
+            <button class="detail-pill-btn primary" id="detail-enter-edit-btn">
+              ${icons.edit}
+              <span>编辑</span>
+            </button>
+            <button class="mini-btn danger" id="edit-delete-btn" title="删除">${icons.trash}</button>
           </div>
+        </header>
+
+        <div class="detail-scroll">
+          <div class="detail-doc-head">
+            <div class="detail-status-line">
+              <span class="detail-status-badge ${
+                item.isCompleted ? "completed" : ""
+              }">${item.isCompleted ? "✓ 已完成" : "● 进行中"}</span>
+              ${
+                createdStr
+                  ? `<span class="detail-time-meta">创建于 ${escapeHtml(
+                      createdStr
+                    )}${updatedStr ? ` · 更新于 ${escapeHtml(updatedStr)}` : ""}</span>`
+                  : ""
+              }
+            </div>
+            <h1 class="detail-title ${
+              item.isCompleted ? "completed" : ""
+            }">${renderInlineMarkdown(item.title)}</h1>
+            <div class="detail-meta-row">
+              ${item.tags
+                .map(
+                  (t) =>
+                    `<span class="tag-pill has-rm ${
+                      activeEditTag === t ? "editing" : ""
+                    }" data-detail-tag="${escapeHtml(
+                      t
+                    )}" title="${
+                      state.platform.isDesktop
+                        ? `单击按 #${escapeHtml(t)} 筛选 · 双击修改此待办的该标签`
+                        : `轻点按 #${escapeHtml(t)} 筛选 · 长按修改此待办的该标签`
+                    }">#${escapeHtml(
+                      t
+                    )}<button class="tag-pill-rm" data-detail-rm-tag="${escapeHtml(
+                      t
+                    )}" title="从此待办移除 #${escapeHtml(t)}">×</button></span>`
+                )
+                .join("")}
+              <button
+                class="detail-meta-quick-link ${
+                  state.detailTagPickerOpen ? "active" : ""
+                }"
+                id="detail-add-tag-btn"
+              >+ 标签</button>
+              ${
+                repTxt
+                  ? `<span class="repeat-pill">🔁 ${escapeHtml(repTxt)}</span>`
+                  : ""
+              }
+              ${
+                rem
+                  ? `<span class="rem-pill ${
+                      rem.overdue && !item.isCompleted ? "overdue" : ""
+                    }" id="detail-quick-rem-btn" style="cursor:pointer" title="点击修改提醒">${icons.bell} ${escapeHtml(
+                      rem.text
+                    )}</span>`
+                  : `<button class="detail-meta-quick-link" id="detail-quick-rem-btn">+ 提醒</button>`
+              }
+            </div>
+            ${tagPickerHtml}
+          </div>
+
+          ${bodyHtml}
         </div>
+      </div>
+    `;
+  }
+
+  // Edit Mode
+  const draft = state.editDraft ?? makeTodoEditDraft(item);
+  const parsedTags = draft.tags;
+  const draftRemIso = fromLocalDatetimeInput(draft.remLocal);
+  const draftRemLabel = formatReminderLabel(draftRemIso);
+  const draftRepTxt = repeatRuleText(
+    ((draft.repeatRule || null) as RepeatRule) ?? null
+  );
+  const unselectedExistingTags = collectAllTags().filter(
+    (t) => !parsedTags.some((cur) => cur.toLowerCase() === t.toLowerCase())
+  );
+
+  let drawerHtml = "";
+  if (state.detailMetaPanel === "tags") {
+    drawerHtml = `
+      <div class="detail-meta-drawer">
+        <div class="row-wrap">
+          <span class="detail-edit-label">已选标签：</span>
+          ${
+            parsedTags.length > 0
+              ? parsedTags
+                  .map(
+                    (t) =>
+                      `<button class="unit-chip active" data-edit-tag-rm="${escapeHtml(
+                        t
+                      )}" title="点击从此待办移除">#${escapeHtml(t)} ×</button>`
+                  )
+                  .join("")
+              : `<span class="hint">暂无</span>`
+          }
+        </div>
+        <div class="detail-tag-picker-row">
+          <input
+            class="input"
+            id="edit-tags"
+            value="${escapeHtml(draft.newTagInput)}"
+            placeholder="输入新标签名，回车添加…"
+            autocomplete="off"
+          />
+          <button class="btn sm primary" id="edit-tag-add-btn">添加</button>
+        </div>
+        ${
+          unselectedExistingTags.length > 0
+            ? `<div class="row-wrap">
+                <span class="hint">已有标签：</span>
+                ${unselectedExistingTags
+                  .map(
+                    (t) =>
+                      `<button class="unit-chip" data-edit-tag-add="${escapeHtml(
+                        t
+                      )}" title="点击添加到此待办">+ #${escapeHtml(t)}</button>`
+                  )
+                  .join("")}
+              </div>`
+            : ""
+        }
+      </div>
+    `;
+  } else if (state.detailMetaPanel === "reminder") {
+    drawerHtml = `
+      <div class="detail-meta-drawer">
+        <div class="row-wrap">
+          <button class="preset-btn" data-edit-preset="15m">15分钟后</button>
+          <button class="preset-btn" data-edit-preset="1h">1小时后</button>
+          <button class="preset-btn" data-edit-preset="today18">今天 18:00</button>
+          <button class="preset-btn" data-edit-preset="tomorrow9">明天 09:00</button>
+          <button class="preset-btn" data-edit-preset="clear">清除</button>
+        </div>
+        <div class="dose-split">
+          <input
+            class="input"
+            type="datetime-local"
+            id="edit-reminder"
+            value="${escapeHtml(draft.remLocal)}"
+          />
+          <select class="input" id="edit-repeat">
+            <option value="" ${!draft.repeatRule ? "selected" : ""}>不重复</option>
+            <option value="daily" ${draft.repeatRule === "daily" ? "selected" : ""}>🔁 每天</option>
+            <option value="weekdays" ${draft.repeatRule === "weekdays" ? "selected" : ""}>🔁 工作日</option>
+            <option value="weekly" ${draft.repeatRule === "weekly" ? "selected" : ""}>🔁 每周</option>
+            <option value="monthly" ${draft.repeatRule === "monthly" ? "selected" : ""}>🔁 每月</option>
+          </select>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="detail-page" id="detail-page">
+      <header class="detail-topbar" ${dragAttr}>
+        <button class="detail-back-btn" id="edit-cancel-btn">
+          ${icons.back}
+          <span>取消</span>
+        </button>
+        <span class="detail-topbar-title">编辑待办</span>
+        <button class="btn sm primary" id="edit-save-btn" title="保存 (Ctrl+Enter)">保存</button>
+      </header>
+
+      <div class="detail-edit-main">
+        <div class="detail-edit-section">
+          <label class="detail-edit-label" for="edit-title">标题</label>
+          <textarea
+            class="detail-title-input"
+            id="edit-title"
+            rows="2"
+            placeholder="简明概括事项（可带 #标签）"
+          >${escapeHtml(draft.title)}</textarea>
+        </div>
+        <div class="detail-edit-section grow">
+          <div class="detail-edit-label-row">
+            <label class="detail-edit-label" for="edit-note">内容</label>
+            <span class="detail-edit-hint">支持 Markdown · Ctrl+Enter 保存</span>
+          </div>
+          <textarea
+            class="detail-content-input"
+            id="edit-note"
+            placeholder="写下详细说明、清单、代码片段或参考链接…"
+          >${escapeHtml(draft.note)}</textarea>
+        </div>
+      </div>
+
+      ${drawerHtml}
+
+      <div class="detail-meta-bar">
+        <div class="detail-meta-bar-left">
+          <button
+            class="detail-meta-chip ${
+              state.detailMetaPanel === "tags" || parsedTags.length > 0
+                ? "active"
+                : ""
+            }"
+            id="detail-meta-tags-btn"
+          ># ${parsedTags.length > 0 ? `标签 (${parsedTags.length})` : "标签"}</button>
+          <button
+            class="detail-meta-chip ${
+              state.detailMetaPanel === "reminder" ||
+              draftRemLabel ||
+              draftRepTxt
+                ? "active"
+                : ""
+            }"
+            id="detail-meta-rem-btn"
+          >⏰ ${
+            draftRemLabel
+              ? escapeHtml(draftRemLabel.text)
+              : draftRepTxt
+              ? escapeHtml(draftRepTxt)
+              : "提醒"
+          }</button>
+          <button
+            class="detail-meta-chip ${draft.isPinned ? "starred" : ""}"
+            id="detail-meta-pin-btn"
+          >${draft.isPinned ? "★ 已置顶" : "☆ 置顶"}</button>
+        </div>
+        ${
+          !item.isCompleted
+            ? `<div class="detail-meta-bar-right">
+                <button class="btn sm" id="edit-move-up" title="上移">↑</button>
+                <button class="btn sm" id="edit-move-down" title="下移">↓</button>
+              </div>`
+            : ""
+        }
       </div>
     </div>
   `;
@@ -1602,7 +2227,28 @@ function renderSettingsModal(): string {
       <div class="row-wrap">
         <button class="btn sm" id="wd-test-btn">测试连接</button>
         <button class="btn sm primary" id="wd-sync-btn">立即双向同步</button>
+        <button class="btn sm" id="wd-export-btn" title="将当前 WebDAV 配置复制到剪贴板">导出到剪贴板</button>
+        <button class="btn sm" id="wd-import-btn" title="从剪贴板或粘贴导入 WebDAV 配置">导入配置</button>
       </div>
+      ${
+        state.showWebDavImportBox
+          ? `<div class="settings-card">
+              <div class="field">
+                <label>粘贴导出的 WebDAV 配置文本（JSON）</label>
+                <textarea
+                  class="textarea"
+                  id="wd-import-textarea"
+                  placeholder='粘贴从另一台设备导出的 {"type":"quicktodo-webdav", ...}'
+                  style="min-height:84px;font-family:Consolas,monospace;font-size:12px"
+                ></textarea>
+              </div>
+              <div class="row-wrap">
+                <button class="btn sm primary" id="wd-import-apply-btn">确认导入</button>
+                <button class="btn sm" id="wd-import-cancel-btn">取消</button>
+              </div>
+            </div>`
+          : ""
+      }
       ${
         state.webdavTestMsg
           ? `<div class="hint" style="color:var(--accent)">${escapeHtml(
@@ -1626,7 +2272,7 @@ function renderSettingsModal(): string {
           ${bodyHtml}
         </div>
         <div class="modal-footer">
-          <span class="hint">QuickTodo v1.7.2</span>
+          <span class="hint">QuickTodo v1.8.0</span>
           <div class="row-wrap">
             <button class="btn" id="settings-cancel-btn">取消</button>
             <button class="btn primary" id="settings-save-btn">保存设置</button>
@@ -1644,6 +2290,53 @@ function formatDeletedTime(utcIso: string): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
     d.getHours()
   )}:${pad(d.getMinutes())}`;
+}
+
+function renderRenameTagModal(): string {
+  if (!state.renamingTag) return "";
+  const oldTag = state.renamingTag;
+  const affectedCount = state.todos.filter((t) =>
+    t.tags.includes(oldTag)
+  ).length;
+  return `
+    <div class="modal-backdrop" id="rename-tag-backdrop">
+      <div class="modal" style="max-width:360px">
+        <div class="modal-header">
+          <span>管理标签 #${escapeHtml(oldTag)}</span>
+          <button class="icon-btn" id="close-rename-tag-btn">${icons.close}</button>
+        </div>
+        <div class="modal-body">
+          <div class="field">
+            <label>重命名标签（不含 # 和空格）</label>
+            <input
+              class="input"
+              id="rename-tag-input"
+              value="${escapeHtml(oldTag)}"
+              placeholder="输入新标签名"
+              autocomplete="off"
+            />
+          </div>
+          <div class="hint">将同步更新 ${affectedCount} 条关联待办；若目标标签已存在会自动合并。</div>
+          ${
+            state.confirmDeleteTag
+              ? `<div class="hint" style="color:var(--danger);background:var(--danger-soft);padding:8px 10px;border-radius:var(--radius-sm)">确认删除标签 #${escapeHtml(
+                  oldTag
+                )}？将仅从 ${affectedCount} 条待办中移除该标签，待办内容本身不会被删除。</div>`
+              : ""
+          }
+        </div>
+        <div class="modal-footer">
+          <button class="btn danger" id="rename-tag-delete-btn">${
+            state.confirmDeleteTag ? "确认删除" : "删除标签"
+          }</button>
+          <div class="row-wrap">
+            <button class="btn" id="rename-tag-cancel-btn">取消</button>
+            <button class="btn primary" id="rename-tag-save-btn">保存</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
 }
 
 function renderTrashModal(): string {
@@ -1904,10 +2597,12 @@ function renderCalendarBoard(): string {
                 <div class="todo-body" data-action="edit" data-id="${escapeHtml(
                   item.id
                 )}">
-                  <div class="todo-title">${escapeHtml(item.title)}</div>
+                  <div class="todo-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
                   ${
                     item.note
-                      ? `<div class="todo-note">${escapeHtml(item.note)}</div>`
+                      ? `<div class="todo-note">${escapeHtml(
+                          formatNotePreview(item.note)
+                        )}</div>`
                       : ""
                   }
                   <div class="todo-meta">
@@ -1965,6 +2660,14 @@ function renderCalendarBoard(): string {
 function render() {
   const root = document.getElementById("app");
   if (!root) return;
+
+  const prevListScrollTop =
+    document.getElementById("todo-list")?.scrollTop ?? 0;
+  const prevDetailScrollEl = document.querySelector(
+    ".detail-scroll"
+  ) as HTMLElement | null;
+  const prevDetailScrollTop = prevDetailScrollEl?.scrollTop ?? 0;
+  const hadDetailPage = Boolean(document.getElementById("detail-page"));
 
   const prevQuickInput = document.getElementById(
     "quick-input"
@@ -2223,12 +2926,16 @@ function render() {
               : ""
           }
           ${tags
-            .map(
-              (tag) =>
-                `<button class="chip ${
-                  state.selectedTag === tag ? "active" : ""
-                }" data-tag="${escapeHtml(tag)}">#${escapeHtml(tag)}</button>`
-            )
+            .map((tag) => {
+              const isActive = state.selectedTag === tag;
+              return `<button class="chip ${
+                isActive ? "active" : ""
+              }" data-tag="${escapeHtml(tag)}" title="${
+                state.platform.isDesktop
+                  ? "双击管理标签（重命名 / 删除）"
+                  : "长按管理标签（重命名 / 删除）"
+              }">#${escapeHtml(tag)}</button>`;
+            })
             .join("")}
         </div>
       </section>
@@ -2302,6 +3009,7 @@ function render() {
 
       ${renderMedModal()}
       ${renderEditModal()}
+      ${renderRenameTagModal()}
       ${renderSettingsModal()}
       ${renderMarkdownModal()}
       ${renderTrashModal()}
@@ -2309,7 +3017,21 @@ function render() {
   `;
 
   bindEvents();
+  detailAnimateIn = false;
   renderToastOnly();
+
+  const nextListEl = document.getElementById("todo-list");
+  if (nextListEl && prevListScrollTop > 0) {
+    nextListEl.scrollTop = prevListScrollTop;
+  }
+  if (hadDetailPage && state.editingId) {
+    const nextDetailScroll = document.querySelector(
+      ".detail-scroll"
+    ) as HTMLElement | null;
+    if (nextDetailScroll && prevDetailScrollTop > 0) {
+      nextDetailScroll.scrollTop = prevDetailScrollTop;
+    }
+  }
 
   const quickEl = document.getElementById(
     "quick-input"
@@ -2657,9 +3379,92 @@ function bindEvents() {
     render();
   });
 
+  const openManageTagModal = (tag: string) => {
+    state.renamingTag = tag;
+    state.confirmDeleteTag = false;
+    render();
+    window.requestAnimationFrame(() => {
+      const inp = document.getElementById(
+        "rename-tag-input"
+      ) as HTMLInputElement | null;
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    });
+  };
+
   document.querySelectorAll<HTMLButtonElement>(".chip").forEach((chip) => {
+    const tag = chip.dataset.tag || "__all__";
+    const isCustomTag = tag !== "__all__" && tag !== "__reminder__";
+    let lpTimer: number | null = null;
+    let lpTriggered = false;
+    let lpStartX = 0;
+    let lpStartY = 0;
+
+    const clearLongPress = () => {
+      if (lpTimer !== null) {
+        window.clearTimeout(lpTimer);
+        lpTimer = null;
+      }
+    };
+
+    if (isCustomTag) {
+      chip.addEventListener("pointerdown", (e) => {
+        if (e.pointerType === "mouse") return;
+        lpTriggered = false;
+        lpStartX = e.clientX;
+        lpStartY = e.clientY;
+        clearLongPress();
+        lpTimer = window.setTimeout(() => {
+          lpTimer = null;
+          lpTriggered = true;
+          try {
+            navigator.vibrate?.(18);
+          } catch {
+            // ignore
+          }
+          openManageTagModal(tag);
+        }, 480);
+      });
+      chip.addEventListener("pointermove", (e) => {
+        if (lpTimer === null) return;
+        if (
+          Math.abs(e.clientX - lpStartX) > 8 ||
+          Math.abs(e.clientY - lpStartY) > 8
+        ) {
+          clearLongPress();
+        }
+      });
+      chip.addEventListener("pointerup", clearLongPress);
+      chip.addEventListener("pointercancel", clearLongPress);
+      chip.addEventListener("pointerleave", clearLongPress);
+      chip.addEventListener("contextmenu", (e) => {
+        if (!state.platform.isDesktop) e.preventDefault();
+      });
+    }
+
     chip.addEventListener("click", () => {
-      state.selectedTag = chip.dataset.tag || "__all__";
+      clearLongPress();
+      if (lpTriggered) {
+        lpTriggered = false;
+        return;
+      }
+      if (state.platform.isDesktop && isCustomTag) {
+        const now = Date.now();
+        if (lastChipClickTag === tag && now - lastChipClickAt < 380) {
+          lastChipClickTag = "";
+          lastChipClickAt = 0;
+          openManageTagModal(tag);
+          return;
+        }
+        lastChipClickTag = tag;
+        lastChipClickAt = now;
+      } else {
+        lastChipClickTag = "";
+        lastChipClickAt = 0;
+      }
+      state.selectedTag = tag;
       render();
       if (state.platform.isDesktop) {
         focusQuickInput();
@@ -2673,6 +3478,12 @@ function bindEvents() {
     el.addEventListener("click", (e) => {
       e.stopPropagation();
       const action = el.dataset.action;
+      if (action === "remove-todo-tag") {
+        const id = el.dataset.id;
+        const tag = el.dataset.tag;
+        if (id && tag) void handleRemoveTodoTag(id, tag);
+        return;
+      }
       if (action === "filter-tag") {
         const tag = el.dataset.tag;
         if (tag) {
@@ -2685,11 +3496,11 @@ function bindEvents() {
       const id = el.dataset.id;
       if (!id) return;
       if (action === "toggle") void handleToggleComplete(id);
+      else if (action === "copy") void handleCopyTodoText(id);
       else if (action === "pin") void handleTogglePin(id);
       else if (action === "delete") void handleDelete(id);
       else if (action === "edit") {
-        state.editingId = id;
-        render();
+        openTodoDetail(id, "view");
       }
     });
   });
@@ -3030,93 +3841,562 @@ function bindEvents() {
       });
   }
 
-  // Edit Regular Todo Modal Events
+  // Full-View Todo Detail Reader & Editor Events
   if (state.editingId) {
-    const closeEdit = () => {
+    const activeId = state.editingId;
+
+    const closeDetail = () => {
       state.editingId = null;
+      state.detailMode = "view";
+      state.detailMetaPanel = "none";
+      state.detailTagPickerOpen = false;
+      state.detailEditingTag = null;
+      state.editDraft = null;
       render();
     };
-    document.getElementById("close-edit-btn")?.addEventListener("click", closeEdit);
-    document.getElementById("edit-cancel-btn")?.addEventListener("click", closeEdit);
-    document.getElementById("edit-backdrop")?.addEventListener("click", (e) => {
-      if (e.target === e.currentTarget) closeEdit();
-    });
 
-    document
-      .querySelectorAll<HTMLButtonElement>("[data-edit-preset]")
-      .forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const remInput = document.getElementById(
-            "edit-reminder"
-          ) as HTMLInputElement | null;
-          if (!remInput) return;
-          const p = btn.dataset.editPreset;
-          if (p === "clear") {
-            remInput.value = "";
-          } else if (p) {
-            remInput.value = toLocalDatetimeInput(
-              presetReminderIso(p as "15m" | "1h" | "today18" | "tomorrow9")
-            );
+    if (state.detailMode === "view") {
+      document
+        .getElementById("close-edit-btn")
+        ?.addEventListener("click", closeDetail);
+      document
+        .getElementById("detail-toggle-btn")
+        ?.addEventListener("click", () => {
+          void handleToggleComplete(activeId);
+        });
+      document
+        .getElementById("detail-pin-btn")
+        ?.addEventListener("click", () => {
+          void handleTogglePin(activeId);
+        });
+      document
+        .getElementById("detail-copy-btn")
+        ?.addEventListener("click", () => {
+          void handleCopyTodoText(activeId);
+        });
+      document
+        .getElementById("detail-enter-edit-btn")
+        ?.addEventListener("click", () => {
+          openTodoDetail(activeId, "edit", "none", "note");
+        });
+      document
+        .getElementById("detail-empty-edit-trigger")
+        ?.addEventListener("click", () => {
+          openTodoDetail(activeId, "edit", "none", "note");
+        });
+      document
+        .getElementById("detail-add-tag-btn")
+        ?.addEventListener("click", () => {
+          state.detailEditingTag = null;
+          state.detailTagPickerOpen = !state.detailTagPickerOpen;
+          render();
+          if (state.detailTagPickerOpen) {
+            window.requestAnimationFrame(() => {
+              document.getElementById("detail-add-tag-input")?.focus();
+            });
           }
         });
-      });
+      document
+        .getElementById("detail-add-tag-close")
+        ?.addEventListener("click", () => {
+          state.detailTagPickerOpen = false;
+          render();
+        });
+      const submitDetailAddTag = async () => {
+        const inp = document.getElementById(
+          "detail-add-tag-input"
+        ) as HTMLInputElement | null;
+        const val = inp?.value ?? "";
+        const ok = await handleAddTodoTags(activeId, val);
+        if (ok) {
+          window.requestAnimationFrame(() => {
+            const nextInp = document.getElementById(
+              "detail-add-tag-input"
+            ) as HTMLInputElement | null;
+            if (nextInp) {
+              nextInp.value = "";
+              nextInp.focus();
+            }
+          });
+        }
+      };
+      document
+        .getElementById("detail-add-tag-submit")
+        ?.addEventListener("click", () => void submitDetailAddTag());
+      document
+        .getElementById("detail-add-tag-input")
+        ?.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && !e.isComposing) {
+            e.preventDefault();
+            void submitDetailAddTag();
+          }
+        });
+      document
+        .querySelectorAll<HTMLButtonElement>("[data-detail-add-existing-tag]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const tag = btn.dataset.detailAddExistingTag;
+            if (tag) void handleAddTodoTags(activeId, tag);
+          });
+        });
+      document
+        .getElementById("detail-quick-rem-btn")
+        ?.addEventListener("click", () => {
+          openTodoDetail(activeId, "edit", "reminder", "none");
+        });
+      document
+        .getElementById("edit-delete-btn")
+        ?.addEventListener("click", () => {
+          void handleDelete(activeId);
+        });
+      document
+        .querySelectorAll<HTMLElement>("[data-detail-rm-tag]")
+        .forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const tag = btn.dataset.detailRmTag;
+            if (tag) {
+              if (state.detailEditingTag === tag) state.detailEditingTag = null;
+              void handleRemoveTodoTag(activeId, tag);
+            }
+          });
+        });
+      const openDetailTagRename = (tag: string) => {
+        state.detailTagPickerOpen = false;
+        state.detailEditingTag = tag;
+        render();
+        window.requestAnimationFrame(() => {
+          const inp = document.getElementById(
+            "detail-rename-tag-input"
+          ) as HTMLInputElement | null;
+          if (inp) {
+            inp.focus();
+            inp.select();
+          }
+        });
+      };
 
-    document.getElementById("edit-move-up")?.addEventListener("click", () => {
-      if (state.editingId) void handleMoveRelative(state.editingId, -1);
-    });
-    document.getElementById("edit-move-down")?.addEventListener("click", () => {
-      if (state.editingId) void handleMoveRelative(state.editingId, 1);
-    });
-    document.getElementById("edit-delete-btn")?.addEventListener("click", () => {
-      if (state.editingId) void handleDelete(state.editingId);
-    });
+      document
+        .querySelectorAll<HTMLElement>("[data-detail-tag]")
+        .forEach((el) => {
+          const tag = el.dataset.detailTag;
+          if (!tag) return;
+          let lpTimer: number | null = null;
+          let lpTriggered = false;
+          let lpStartX = 0;
+          let lpStartY = 0;
+          let clickTimer: number | null = null;
+          const clearLp = () => {
+            if (lpTimer !== null) {
+              window.clearTimeout(lpTimer);
+              lpTimer = null;
+            }
+          };
+          const clearClick = () => {
+            if (clickTimer !== null) {
+              window.clearTimeout(clickTimer);
+              clickTimer = null;
+            }
+          };
+          const goFilterTag = () => {
+            state.selectedTag = tag;
+            state.viewMode = "list";
+            closeDetail();
+          };
 
-    document
-      .getElementById("edit-save-btn")
-      ?.addEventListener("click", async () => {
-        if (!state.editingId) return;
-        const title = (
-          document.getElementById("edit-title") as HTMLInputElement
-        ).value.trim();
-        const note = (
-          document.getElementById("edit-note") as HTMLTextAreaElement
-        ).value;
-        const tagsRaw = (
-          document.getElementById("edit-tags") as HTMLInputElement
-        ).value;
-        const remVal = (
-          document.getElementById("edit-reminder") as HTMLInputElement | null
-        )?.value ?? "";
-        const repVal = (
-          document.getElementById("edit-repeat") as HTMLSelectElement | null
-        )?.value;
-        const isPinned = (
-          document.getElementById("edit-pinned") as HTMLInputElement
-        ).checked;
+          el.addEventListener("click", (e) => {
+            clearLp();
+            if ((e.target as HTMLElement).closest("[data-detail-rm-tag]")) {
+              return;
+            }
+            if (lpTriggered) {
+              lpTriggered = false;
+              return;
+            }
+            if (state.platform.isDesktop) {
+              clearClick();
+              clickTimer = window.setTimeout(() => {
+                clickTimer = null;
+                goFilterTag();
+              }, 220);
+            } else {
+              goFilterTag();
+            }
+          });
 
-        const tags = tagsRaw
+          el.addEventListener("dblclick", (e) => {
+            clearClick();
+            clearLp();
+            if ((e.target as HTMLElement).closest("[data-detail-rm-tag]")) {
+              return;
+            }
+            openDetailTagRename(tag);
+          });
+
+          el.addEventListener("pointerdown", (e) => {
+            if (e.pointerType === "mouse") return;
+            if ((e.target as HTMLElement).closest("[data-detail-rm-tag]")) {
+              return;
+            }
+            lpTriggered = false;
+            lpStartX = e.clientX;
+            lpStartY = e.clientY;
+            clearLp();
+            lpTimer = window.setTimeout(() => {
+              lpTimer = null;
+              lpTriggered = true;
+              try {
+                navigator.vibrate?.(18);
+              } catch {
+                // ignore
+              }
+              openDetailTagRename(tag);
+            }, 480);
+          });
+          el.addEventListener("pointermove", (e) => {
+            if (lpTimer === null) return;
+            if (
+              Math.abs(e.clientX - lpStartX) > 8 ||
+              Math.abs(e.clientY - lpStartY) > 8
+            ) {
+              clearLp();
+            }
+          });
+          el.addEventListener("pointerup", clearLp);
+          el.addEventListener("pointercancel", clearLp);
+          el.addEventListener("pointerleave", clearLp);
+          el.addEventListener("contextmenu", (e) => {
+            if (!state.platform.isDesktop) e.preventDefault();
+          });
+        });
+      if (state.detailEditingTag) {
+        const curEditTag = state.detailEditingTag;
+        const submitRenameTodoTag = () => {
+          const inp = document.getElementById(
+            "detail-rename-tag-input"
+          ) as HTMLInputElement | null;
+          void handleRenameTodoTag(activeId, curEditTag, inp?.value ?? "");
+        };
+        document
+          .getElementById("detail-rename-tag-submit")
+          ?.addEventListener("click", submitRenameTodoTag);
+        document
+          .getElementById("detail-rename-tag-cancel")
+          ?.addEventListener("click", () => {
+            state.detailEditingTag = null;
+            render();
+          });
+        document
+          .getElementById("detail-rename-tag-input")
+          ?.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" && !e.isComposing) {
+              e.preventDefault();
+              submitRenameTodoTag();
+            }
+          });
+        document
+          .getElementById("detail-filter-tag-btn")
+          ?.addEventListener("click", () => {
+            state.selectedTag = curEditTag;
+            state.viewMode = "list";
+            closeDetail();
+          });
+      }
+    } else {
+      const titleEl = document.getElementById(
+        "edit-title"
+      ) as HTMLTextAreaElement | null;
+      const noteEl = document.getElementById(
+        "edit-note"
+      ) as HTMLTextAreaElement | null;
+      autoResizeDetailTitle(titleEl);
+      titleEl?.addEventListener("input", () => autoResizeDetailTitle(titleEl));
+
+      const exitEditToView = () => {
+        state.detailMode = "view";
+        state.detailMetaPanel = "none";
+        state.editDraft = null;
+        render();
+      };
+
+      const appendDraftTags = (raw: string): boolean => {
+        if (!state.editDraft) return false;
+        const incoming = raw
           .split(/[\s,，]+/)
           .map((t) => t.replace(/^#/, "").trim())
           .filter(Boolean);
+        let changed = false;
+        for (const t of incoming) {
+          if (
+            !state.editDraft.tags.some(
+              (x) => x.toLowerCase() === t.toLowerCase()
+            )
+          ) {
+            state.editDraft.tags.push(t);
+            changed = true;
+          }
+        }
+        return changed;
+      };
 
+      const submitDetailSave = async () => {
+        captureEditDraftFromDom();
+        if (!state.editingId || !state.editDraft) return;
+        const d = state.editDraft;
+        const title = d.title.replace(/\r?\n+/g, " ").trim();
+        if (!title) {
+          showToast("标题不能为空");
+          titleEl?.focus();
+          return;
+        }
+        if (d.newTagInput.trim()) {
+          appendDraftTags(d.newTagInput);
+          d.newTagInput = "";
+        }
+        const tags = [...d.tags];
         try {
           setTodosAndSyncAlarms(
             await api.updateTodo({
               id: state.editingId,
               title,
-              note,
-              isPinned,
+              note: d.note,
+              isPinned: d.isPinned,
               tags,
-              reminderAt: fromLocalDatetimeInput(remVal),
-              repeatRule: ((repVal || null) as RepeatRule) ?? null,
+              reminderAt: fromLocalDatetimeInput(d.remLocal),
+              repeatRule: ((d.repeatRule || null) as RepeatRule) ?? null,
             })
           );
-          state.editingId = null;
+          state.detailMode = "view";
+          state.detailMetaPanel = "none";
+          state.editDraft = null;
           render();
           showToast("已保存修改");
           scheduleAutoSync();
         } catch (err) {
           showToast(String(err));
+        }
+      };
+
+      document
+        .getElementById("edit-cancel-btn")
+        ?.addEventListener("click", exitEditToView);
+      document
+        .getElementById("edit-save-btn")
+        ?.addEventListener("click", () => void submitDetailSave());
+
+      const handleCtrlEnter = (e: KeyboardEvent) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.isComposing) {
+          e.preventDefault();
+          void submitDetailSave();
+        }
+      };
+      titleEl?.addEventListener("keydown", handleCtrlEnter);
+      noteEl?.addEventListener("keydown", handleCtrlEnter);
+
+      document
+        .getElementById("detail-meta-tags-btn")
+        ?.addEventListener("click", () => {
+          captureEditDraftFromDom();
+          state.detailMetaPanel =
+            state.detailMetaPanel === "tags" ? "none" : "tags";
+          render();
+          if (state.detailMetaPanel === "tags") {
+            window.requestAnimationFrame(() => {
+              document.getElementById("edit-tags")?.focus();
+            });
+          }
+        });
+
+      document
+        .getElementById("detail-meta-rem-btn")
+        ?.addEventListener("click", () => {
+          captureEditDraftFromDom();
+          state.detailMetaPanel =
+            state.detailMetaPanel === "reminder" ? "none" : "reminder";
+          render();
+        });
+
+      document
+        .getElementById("detail-meta-pin-btn")
+        ?.addEventListener("click", () => {
+          captureEditDraftFromDom();
+          if (state.editDraft) {
+            state.editDraft.isPinned = !state.editDraft.isPinned;
+          }
+          render();
+        });
+
+      const commitEditTagInput = () => {
+        captureEditDraftFromDom();
+        if (!state.editDraft) return;
+        const raw = state.editDraft.newTagInput.trim();
+        if (!raw) {
+          showToast("请输入标签名");
+          return;
+        }
+        appendDraftTags(raw);
+        state.editDraft.newTagInput = "";
+        render();
+        window.requestAnimationFrame(() => {
+          document.getElementById("edit-tags")?.focus();
+        });
+      };
+
+      document
+        .getElementById("edit-tag-add-btn")
+        ?.addEventListener("click", commitEditTagInput);
+      document
+        .getElementById("edit-tags")
+        ?.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && !e.isComposing) {
+            e.preventDefault();
+            commitEditTagInput();
+          }
+        });
+
+      document
+        .querySelectorAll<HTMLButtonElement>("[data-edit-tag-rm]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            captureEditDraftFromDom();
+            if (!state.editDraft) return;
+            const rm = btn.dataset.editTagRm;
+            if (!rm) return;
+            state.editDraft.tags = state.editDraft.tags.filter((t) => t !== rm);
+            render();
+          });
+        });
+
+      document
+        .querySelectorAll<HTMLButtonElement>("[data-edit-tag-add]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            captureEditDraftFromDom();
+            if (!state.editDraft) return;
+            const pick = btn.dataset.editTagAdd;
+            if (!pick) return;
+            appendDraftTags(pick);
+            render();
+          });
+        });
+
+      document
+        .querySelectorAll<HTMLButtonElement>("[data-edit-preset]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            captureEditDraftFromDom();
+            const remInput = document.getElementById(
+              "edit-reminder"
+            ) as HTMLInputElement | null;
+            const p = btn.dataset.editPreset;
+            const nextVal =
+              p === "clear"
+                ? ""
+                : p
+                ? toLocalDatetimeInput(
+                    presetReminderIso(
+                      p as "15m" | "1h" | "today18" | "tomorrow9"
+                    )
+                  )
+                : "";
+            if (remInput) remInput.value = nextVal;
+            if (state.editDraft) state.editDraft.remLocal = nextVal;
+            render();
+          });
+        });
+
+      document.getElementById("edit-move-up")?.addEventListener("click", () => {
+        void handleMoveRelative(activeId, -1);
+      });
+      document
+        .getElementById("edit-move-down")
+        ?.addEventListener("click", () => {
+          void handleMoveRelative(activeId, 1);
+        });
+    }
+  }
+
+  // Manage Tag (Rename / Delete) Modal Events
+  if (state.renamingTag) {
+    const oldTag = state.renamingTag;
+    const closeRename = () => {
+      state.renamingTag = null;
+      state.confirmDeleteTag = false;
+      render();
+    };
+    const submitRename = async () => {
+      const inp = document.getElementById(
+        "rename-tag-input"
+      ) as HTMLInputElement | null;
+      const newName = (inp?.value ?? "").trim().replace(/^#/, "");
+      if (!newName) {
+        showToast("标签名称不能为空");
+        return;
+      }
+      if (/[\s#]/.test(newName)) {
+        showToast("标签名称不能包含空格或 #");
+        return;
+      }
+      if (newName === oldTag) {
+        closeRename();
+        return;
+      }
+      try {
+        setTodosAndSyncAlarms(await api.renameTag(oldTag, newName));
+        state.selectedTag = newName;
+        state.renamingTag = null;
+        state.confirmDeleteTag = false;
+        render();
+        showToast(`已将 #${oldTag} 重命名为 #${newName}`);
+        scheduleAutoSync();
+      } catch (err) {
+        showToast(String(err));
+      }
+    };
+
+    document
+      .getElementById("rename-tag-delete-btn")
+      ?.addEventListener("click", async () => {
+        if (!state.confirmDeleteTag) {
+          state.confirmDeleteTag = true;
+          render();
+          return;
+        }
+        try {
+          setTodosAndSyncAlarms(await api.deleteTag(oldTag));
+          if (state.selectedTag === oldTag) {
+            state.selectedTag = "__all__";
+          }
+          state.renamingTag = null;
+          state.confirmDeleteTag = false;
+          render();
+          showToast(`已删除标签 #${oldTag}（待办内容已保留）`);
+          scheduleAutoSync();
+        } catch (err) {
+          showToast(String(err));
+        }
+      });
+
+    document
+      .getElementById("close-rename-tag-btn")
+      ?.addEventListener("click", closeRename);
+    document
+      .getElementById("rename-tag-cancel-btn")
+      ?.addEventListener("click", closeRename);
+    document
+      .getElementById("rename-tag-backdrop")
+      ?.addEventListener("click", (e) => {
+        if (e.target === e.currentTarget) closeRename();
+      });
+    document
+      .getElementById("rename-tag-save-btn")
+      ?.addEventListener("click", () => void submitRename());
+    document
+      .getElementById("rename-tag-input")
+      ?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.isComposing) {
+          e.preventDefault();
+          void submitRename();
         }
       });
   }
@@ -3126,6 +4406,7 @@ function bindEvents() {
     const closeSettings = () => {
       state.showSettings = false;
       state.settingsDraft = null;
+      state.showWebDavImportBox = false;
       applyTheme(state.settings.theme);
       androidSettings.setReminderSound(state.settings.reminderSound || "chime");
       render();
@@ -3296,6 +4577,141 @@ function bindEvents() {
       };
     };
 
+    const parseWebDavImportText = (raw: string) => {
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      const start = trimmed.indexOf("{");
+      const end = trimmed.lastIndexOf("}");
+      if (start < 0 || end <= start) return null;
+      const parsed = JSON.parse(trimmed.slice(start, end + 1)) as Record<
+        string,
+        unknown
+      >;
+      const serverUrl = String(
+        parsed.serverUrl ?? parsed.url ?? ""
+      ).trim();
+      const username = String(
+        parsed.username ?? parsed.user ?? ""
+      ).trim();
+      const password = String(parsed.password ?? parsed.pass ?? "");
+      if (!serverUrl && !username && !password) return null;
+      const remoteDir =
+        String(parsed.remoteDir ?? parsed.dir ?? "QuickTodo").trim() ||
+        "QuickTodo";
+      const autoSync =
+        typeof parsed.autoSync === "boolean" ? parsed.autoSync : true;
+      const syncIntervalSecs =
+        typeof parsed.syncIntervalSecs === "number" &&
+        parsed.syncIntervalSecs >= 30
+          ? parsed.syncIntervalSecs
+          : 120;
+      const enabled =
+        typeof parsed.enabled === "boolean" ? parsed.enabled : true;
+      return {
+        enabled,
+        serverUrl,
+        remoteDir,
+        username,
+        password,
+        autoSync,
+        syncIntervalSecs,
+      };
+    };
+
+    const applyImportedWebDav = (raw: string): boolean => {
+      try {
+        const cfg = parseWebDavImportText(raw);
+        if (!cfg) return false;
+        const form = readSettingsForm();
+        form.webdav = cfg;
+        state.settingsDraft = form;
+        state.showWebDavImportBox = false;
+        state.webdavTestMsg = "已导入配置，可点「测试连接」或「保存设置」";
+        render();
+        showToast("已导入 WebDAV 配置");
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    document
+      .getElementById("wd-export-btn")
+      ?.addEventListener("click", async () => {
+        const form = readSettingsForm();
+        const w = form.webdav;
+        if (!w.serverUrl.trim() && !w.username.trim()) {
+          showToast("请先填写 WebDAV 配置后再导出");
+          return;
+        }
+        const payload = {
+          type: "quicktodo-webdav",
+          version: 1,
+          enabled: w.enabled,
+          serverUrl: w.serverUrl.trim(),
+          remoteDir: w.remoteDir.trim() || "QuickTodo",
+          username: w.username.trim(),
+          password: w.password,
+          autoSync: w.autoSync,
+          syncIntervalSecs: w.syncIntervalSecs,
+        };
+        const ok = await copyTextToClipboard(JSON.stringify(payload, null, 2));
+        if (ok) {
+          state.webdavTestMsg =
+            "已导出配置到剪贴板（含应用密码，请勿发给他人）";
+          state.settingsDraft = form;
+          render();
+          showToast("已导出 WebDAV 配置到剪贴板");
+        } else {
+          showToast("导出失败，请重试");
+        }
+      });
+
+    document
+      .getElementById("wd-import-btn")
+      ?.addEventListener("click", async () => {
+        const form = readSettingsForm();
+        state.settingsDraft = form;
+        if (state.showWebDavImportBox) {
+          state.showWebDavImportBox = false;
+          render();
+          return;
+        }
+        try {
+          if (navigator.clipboard?.readText) {
+            const clip = await navigator.clipboard.readText();
+            if (clip && applyImportedWebDav(clip)) {
+              return;
+            }
+          }
+        } catch {
+          // Android WebView or permission restriction: fall back to paste box
+        }
+        state.showWebDavImportBox = true;
+        render();
+        window.requestAnimationFrame(() => {
+          document.getElementById("wd-import-textarea")?.focus();
+        });
+      });
+
+    document
+      .getElementById("wd-import-apply-btn")
+      ?.addEventListener("click", () => {
+        const ta = document.getElementById(
+          "wd-import-textarea"
+        ) as HTMLTextAreaElement | null;
+        if (!applyImportedWebDav(ta?.value ?? "")) {
+          showToast("配置格式无效，请粘贴完整的导出文本");
+        }
+      });
+
+    document
+      .getElementById("wd-import-cancel-btn")
+      ?.addEventListener("click", () => {
+        state.showWebDavImportBox = false;
+        render();
+      });
+
     document
       .getElementById("wd-test-btn")
       ?.addEventListener("click", async () => {
@@ -3339,6 +4755,7 @@ function bindEvents() {
           );
           state.settingsDraft = null;
           state.showSettings = false;
+          state.showWebDavImportBox = false;
           state.syncStatusText = state.settings.webdav.enabled
             ? "WebDAV 已启用"
             : "本地模式";
@@ -3464,7 +4881,25 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   if (state.editingId) {
-    state.editingId = null;
+    if (state.detailEditingTag) {
+      state.detailEditingTag = null;
+    } else if (state.detailTagPickerOpen) {
+      state.detailTagPickerOpen = false;
+    } else if (state.detailMode === "edit") {
+      state.detailMode = "view";
+      state.detailMetaPanel = "none";
+      state.editDraft = null;
+    } else {
+      state.editingId = null;
+      state.detailMetaPanel = "none";
+      state.editDraft = null;
+    }
+    render();
+    return;
+  }
+  if (state.renamingTag) {
+    state.renamingTag = null;
+    state.confirmDeleteTag = false;
     render();
     return;
   }
@@ -3538,6 +4973,7 @@ async function bootstrap() {
         ([freshTodos, freshMeds]) => {
           state.todos = freshTodos;
           state.medications = freshMeds;
+          reconcileActiveReminderBanners();
           render();
           focusQuickInput();
         }

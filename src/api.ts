@@ -215,6 +215,10 @@ export const api = {
   clearTrash: () => invoke<TrashItem[]>("clear_trash"),
   reorderTodos: (orderedIds: string[]) =>
     invoke<TodoItem[]>("reorder_todos", { orderedIds }),
+  renameTag: (oldName: string, newName: string) =>
+    invoke<TodoItem[]>("rename_tag", { oldName, newName }),
+  deleteTag: (tagName: string) =>
+    invoke<TodoItem[]>("delete_tag", { tagName }),
   snoozeReminder: (id: string, minutes: number) =>
     invoke<TodoItem[]>("snooze_reminder", { id, minutes }),
   getMarkdownPreview: () => invoke<string>("get_markdown_preview"),

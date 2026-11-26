@@ -7,7 +7,7 @@
 - 产品交互、界面布局、卡片/弹窗行为变更 → 更新 `docs/DESIGN.md`（及 `README.md` 特性概览）
 - 数据结构（`TodoItem` / `MedicationPlan` / `TodoStoreData`）或 WebDAV 合并逻辑变更 → 更新 `docs/DESIGN.md` 与 `SYNC_PROTOCOL.md`
 - 提醒机制、Android 原生权限/闹钟桥接、构建配置变更 → 更新 `docs/DESIGN.md`
-- 版本号递增 → 同步更新文档顶部版本号以及代码中的 5 处版本声明（`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src-tauri/src/webdav.rs`、`src/main.ts`）
+- 版本号递增 → **同一批功能迭代与 Bug 修复保持同一个版本号**，不要每修一次小问题就跳号；仅在正式开启新版本时递增，并同步更新文档顶部版本号以及代码中的 5 处版本声明（`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src-tauri/src/webdav.rs`、`src/main.ts`）
 
 ## 2. 不可违背的架构红线
 - **普通待办保持极简**：禁止将吃药专用字段（剂量、每日多时段等）重新塞入普通待办输入框或普通待办编辑弹窗。

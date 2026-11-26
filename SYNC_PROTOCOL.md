@@ -1,4 +1,4 @@
-# QuickTodo 跨端同步协议规范 (`v1.7.2`)
+# QuickTodo 跨端同步协议规范 (`v1.8.0`)
 
 Windows 与 Android 客户端共用完全一致的数据结构与 **三方合并（Three-Way Merge）** 算法，通过 WebDAV 同步，云端 `todos.json` **只保留当前真实存在的待办与吃药计划，彻底不包含 `tombstones` 或已删除残留**。
 

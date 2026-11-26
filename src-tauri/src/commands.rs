@@ -591,6 +591,83 @@ pub fn reorder_todos(
 }
 
 #[tauri::command]
+pub fn rename_tag(
+    state: State<'_, AppState>,
+    old_name: String,
+    new_name: String,
+) -> Result<Vec<TodoItem>, String> {
+    let old_clean = old_name.trim().trim_start_matches('#').to_string();
+    let new_clean = new_name.trim().trim_start_matches('#').to_string();
+    if old_clean.is_empty() || new_clean.is_empty() {
+        return Err("标签名称不能为空".to_string());
+    }
+    if new_clean.chars().any(|c| c.is_whitespace() || c == '#') {
+        return Err("标签名称不能包含空格或 #".to_string());
+    }
+
+    let mut guard = state.store.lock().map_err(|_| "状态锁异常".to_string())?;
+    if old_clean == new_clean {
+        return Ok(active_sorted_items(&guard.items));
+    }
+
+    let now = now_utc_iso();
+    let mut any_changed = false;
+    for item in &mut guard.items {
+        if item.tags.iter().any(|t| t == &old_clean) {
+            let mut next_tags: Vec<String> = Vec::with_capacity(item.tags.len());
+            for t in &item.tags {
+                let candidate = if t == &old_clean {
+                    new_clean.as_str()
+                } else {
+                    t.as_str()
+                };
+                if !next_tags.iter().any(|x| x.eq_ignore_ascii_case(candidate)) {
+                    next_tags.push(candidate.to_string());
+                }
+            }
+            if next_tags != item.tags {
+                item.tags = next_tags;
+                item.updated_at = now.clone();
+                any_changed = true;
+            }
+        }
+    }
+
+    if any_changed {
+        state.storage.save_store(&mut guard)?;
+    }
+    Ok(active_sorted_items(&guard.items))
+}
+
+#[tauri::command]
+pub fn delete_tag(
+    state: State<'_, AppState>,
+    tag_name: String,
+) -> Result<Vec<TodoItem>, String> {
+    let clean = tag_name.trim().trim_start_matches('#').to_string();
+    if clean.is_empty() {
+        return Err("标签名称不能为空".to_string());
+    }
+
+    let mut guard = state.store.lock().map_err(|_| "状态锁异常".to_string())?;
+    let now = now_utc_iso();
+    let mut any_changed = false;
+    for item in &mut guard.items {
+        let prev_len = item.tags.len();
+        item.tags.retain(|t| t != &clean);
+        if item.tags.len() != prev_len {
+            item.updated_at = now.clone();
+            any_changed = true;
+        }
+    }
+
+    if any_changed {
+        state.storage.save_store(&mut guard)?;
+    }
+    Ok(active_sorted_items(&guard.items))
+}
+
+#[tauri::command]
 pub fn snooze_reminder(
     app: AppHandle,
     state: State<'_, AppState>,
