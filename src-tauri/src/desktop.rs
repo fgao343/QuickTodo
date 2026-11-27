@@ -8,10 +8,40 @@ use tauri::{
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
+#[cfg(target_os = "windows")]
+fn bring_hwnd_to_front(win: &tauri::WebviewWindow) {
+    if let Ok(hwnd) = win.hwnd() {
+        extern "system" {
+            fn BringWindowToTop(hwnd: *mut std::ffi::c_void) -> i32;
+            fn SetForegroundWindow(hwnd: *mut std::ffi::c_void) -> i32;
+        }
+        unsafe {
+            BringWindowToTop(hwnd.0 as *mut std::ffi::c_void);
+            SetForegroundWindow(hwnd.0 as *mut std::ffi::c_void);
+        }
+    }
+}
+
+fn is_window_foreground(win: &tauri::WebviewWindow) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hwnd) = win.hwnd() {
+            extern "system" {
+                fn GetForegroundWindow() -> *mut std::ffi::c_void;
+            }
+            let fg = unsafe { GetForegroundWindow() };
+            return !fg.is_null() && fg == (hwnd.0 as *mut std::ffi::c_void);
+        }
+    }
+    win.is_focused().unwrap_or(false)
+}
+
 pub fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
+        #[cfg(target_os = "windows")]
+        bring_hwnd_to_front(&win);
         let _ = win.set_focus();
         let _ = app.emit("quicktodo://focus-input", ());
     }
@@ -33,6 +63,8 @@ pub fn alert_reminder_window(app: &AppHandle, play_beep: bool) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
+        #[cfg(target_os = "windows")]
+        bring_hwnd_to_front(&win);
         let _ = win.set_focus();
     }
     if play_beep {
@@ -51,6 +83,19 @@ pub fn toggle_main_window(app: &AppHandle) {
         let is_visible = win.is_visible().unwrap_or(false);
         let is_minimized = win.is_minimized().unwrap_or(false);
         if is_visible && !is_minimized {
+            let _ = win.hide();
+        } else {
+            show_main_window(app);
+        }
+    }
+}
+
+pub fn toggle_main_window_from_shortcut(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let is_visible = win.is_visible().unwrap_or(false);
+        let is_minimized = win.is_minimized().unwrap_or(false);
+        let is_foreground = is_window_foreground(&win);
+        if is_visible && !is_minimized && is_foreground {
             let _ = win.hide();
         } else {
             show_main_window(app);
@@ -131,7 +176,7 @@ pub fn register_shortcut(app: &AppHandle, shortcut_str: &str) -> Result<(), Stri
     app.global_shortcut()
         .on_shortcut(shortcut, move |app_handle, _shortcut, event| {
             if event.state() == ShortcutState::Pressed {
-                toggle_main_window(app_handle);
+                toggle_main_window_from_shortcut(app_handle);
             }
         })
         .map_err(|e| format!("注册全局快捷键 {} 失败（可能已被其他程序占用）: {}", trimmed, e))?;
