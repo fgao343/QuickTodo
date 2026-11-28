@@ -161,8 +161,11 @@ QuickTodo 是一款基于 **Tauri 2.0（Rust 后端 + TypeScript/HTML/CSS 共享
   - `kotlin.incremental=false`（`src-tauri/gen/android/gradle.properties`，规避 Windows 跨盘符 `C:\` / `F:\` 增量编译报错）。
   - `proguard-rules.pro` 保留 `com.quicktodo.app.AndroidSettingsBridge` 所有 `@JavascriptInterface` 方法。
 
-### 5.3 版本号与成品输出规范
+### 5.3 版本号、成品输出与 GitHub Actions 自动打包
 - **版本节奏与同步**：同一批需求打磨与 Bug 修复**保持同一个版本号**，不再每修一次就跳号；正式升版时同步更新 5 处：`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`src-tauri/src/webdav.rs`（User-Agent）、`src/main.ts`（设置页底部版本号）。
-- **成品目录**：`release/`
+- **本地成品目录**：`release/`
   - Windows：`release/QuickTodo.exe`
   - Android：**必须带版本号与编译时间戳**：`release/QuickTodo-android-v<version>-<yyyyMMdd-HHmm>.apk`
+- **GitHub Actions 云端自动打包（`.github/workflows/release.yml`）**：
+  - **触发方式**：① 推送 `v*` 标签（如 `git tag v1.8.0 && git push origin v1.8.0`）自动并行编译 Windows + Android 并发布到 GitHub Releases；② 在 GitHub 网页 `Actions → Build & Release QuickTodo → Run workflow` 手动触发（可选是否同时创建 Release，始终上传 Artifacts 供下载）。
+  - **Android 固定签名（强烈推荐配置一次）**：`build.gradle.kts` 支持通过 GitHub Secrets（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`）使用固定签名证书，确保云端每次编出的 APK 签名一致、可直接覆盖安装不丢本地数据；未配置时自动回退 debug 签名仍可正常出包。

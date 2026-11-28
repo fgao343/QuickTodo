@@ -63,3 +63,11 @@ npx tauri android build --apk --target aarch64
 
 - **Windows 独立版**：`release/QuickTodo.exe`
 - **Android 安装包**：`release/QuickTodo-android-v<版本号>-<yyyyMMdd-HHmm>.apk`
+
+## GitHub Actions 云端自动打包
+
+仓库已内置 [`.github/workflows/release.yml`](./.github/workflows/release.yml)，支持云端并行编译 Windows（`QuickTodo.exe`）与 Android arm64 APK：
+
+- **打 Tag 自动发版**：执行 `git tag v1.8.0 && git push origin v1.8.0`，构建完成后自动创建 GitHub Release 并挂载双端安装包。
+- **手动触发打包**：进入 GitHub 仓库 → **Actions** → **Build & Release QuickTodo** → **Run workflow**（可按需勾选是否同时发布到 Releases，构建产物均会保存在 Artifacts 中供下载）。
+- **保持 Android 签名一致（可选，推荐）**：在仓库 **Settings → Secrets and variables → Actions** 添加 4 个 Secret（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`），即可每次覆盖安装不丢数据（可直接把本机 `%USERPROFILE%\.android\debug.keystore` 转 Base64 上传，密码 `android`，别名 `androiddebugkey`）。
