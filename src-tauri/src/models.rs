@@ -338,6 +338,8 @@ pub struct AppSettings {
     pub auto_start: bool,
     #[serde(default = "default_reminder_sound")]
     pub reminder_sound: String,
+    #[serde(default = "default_sort_mode")]
+    pub sort_mode: String,
     #[serde(default)]
     pub webdav: WebDavConfig,
 }
@@ -354,6 +356,10 @@ fn default_reminder_sound() -> String {
     "chime".to_string()
 }
 
+fn default_sort_mode() -> String {
+    "created_desc".to_string()
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -362,6 +368,7 @@ impl Default for AppSettings {
             global_shortcut: default_shortcut(),
             auto_start: false,
             reminder_sound: default_reminder_sound(),
+            sort_mode: default_sort_mode(),
             webdav: WebDavConfig::default(),
         }
     }

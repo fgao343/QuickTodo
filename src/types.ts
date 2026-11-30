@@ -65,6 +65,7 @@ export interface AppSettings {
   globalShortcut: string;
   autoStart: boolean;
   reminderSound?: ReminderSoundId | string;
+  sortMode?: "created_desc" | "created_asc" | string;
   webdav: WebDavConfig;
 }
 

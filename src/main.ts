@@ -56,20 +56,20 @@ interface TodoEditDraft {
   isPinned: boolean;
 }
 
-type TodoSortMode = "manual" | "created_asc" | "created_desc";
+type TodoSortMode = "created_desc" | "created_asc";
 
 const SORT_MODE_STORAGE_KEY = "quicktodo_sort_mode";
 
+function normalizeSortMode(raw: string | null | undefined): TodoSortMode {
+  return raw === "created_asc" ? "created_asc" : "created_desc";
+}
+
 function loadSavedSortMode(): TodoSortMode {
   try {
-    const raw = window.localStorage.getItem(SORT_MODE_STORAGE_KEY);
-    if (raw === "created_asc" || raw === "created_desc" || raw === "manual") {
-      return raw;
-    }
+    return normalizeSortMode(window.localStorage.getItem(SORT_MODE_STORAGE_KEY));
   } catch {
-    // ignore
+    return "created_desc";
   }
-  return "manual";
 }
 
 function saveSortMode(mode: TodoSortMode) {
@@ -650,7 +650,6 @@ function getFilteredTodos() {
   };
 
   const sortItems = (list: TodoItem[]): TodoItem[] => {
-    if (state.sortMode === "manual") return list;
     const dir = state.sortMode === "created_asc" ? 1 : -1;
     return [...list].sort((a, b) => {
       const ta = Date.parse(a.createdAt) || 0;
@@ -1055,10 +1054,6 @@ async function handleRestoreFromTrash(id: string) {
 }
 
 async function handleMoveRelative(id: string, delta: -1 | 1) {
-  if (state.sortMode !== "manual") {
-    state.sortMode = "manual";
-    saveSortMode("manual");
-  }
   const activeIds = state.todos
     .filter((t) => !t.isCompleted)
     .map((t) => t.id);
@@ -1600,24 +1595,13 @@ function renderTodoCard(item: TodoItem): string {
     ? `<div class="todo-note">${escapeHtml(notePreview)}</div>`
     : "";
 
-  const canDrag =
-    !item.isCompleted &&
-    state.platform.isDesktop &&
-    state.sortMode === "manual";
-
   return `
     <div
       class="todo-card ${item.isPinned && !item.isCompleted ? "pinned" : ""} ${
         item.isCompleted ? "completed" : ""
       }"
       data-id="${escapeHtml(item.id)}"
-      draggable="${canDrag ? "true" : "false"}"
     >
-      ${
-        !item.isCompleted && state.sortMode === "manual"
-          ? `<span class="drag-handle" title="拖拽排序">${icons.grip}</span>`
-          : ""
-      }
       <button
         class="check-btn ${item.isCompleted ? "checked" : ""}"
         data-action="toggle"
@@ -2966,22 +2950,14 @@ function render() {
             }
           </div>
           <button
-            class="sort-btn ${state.sortMode !== "manual" ? "active" : ""}"
+            class="sort-btn ${state.sortMode === "created_asc" ? "active" : ""}"
             id="btn-sort-mode"
             title="${
-              state.sortMode === "manual"
-                ? "当前：默认/手动排序（点击切换按创建时间正序）"
-                : state.sortMode === "created_asc"
-                ? "当前：按创建时间正序（最早在前），点击切换倒序"
-                : "当前：按创建时间倒序（最新在前），点击恢复默认排序"
+              state.sortMode === "created_asc"
+                ? "当前：按创建时间正序（最早在前），点击切换最新在前"
+                : "当前：按创建时间倒序（最新在前），点击切换最早在前"
             }"
-          >${
-            state.sortMode === "manual"
-              ? "⇅ 默认"
-              : state.sortMode === "created_asc"
-              ? "创建 ↑"
-              : "创建 ↓"
-          }</button>
+          >${state.sortMode === "created_asc" ? "创建 ↑" : "创建 ↓"}</button>
         </div>
         <div class="chips">
           <button class="chip ${
@@ -3450,21 +3426,17 @@ function bindEvents() {
 
   document.getElementById("btn-sort-mode")?.addEventListener("click", () => {
     const next: TodoSortMode =
-      state.sortMode === "manual"
-        ? "created_asc"
-        : state.sortMode === "created_asc"
-        ? "created_desc"
-        : "manual";
+      state.sortMode === "created_desc" ? "created_asc" : "created_desc";
     state.sortMode = next;
+    state.settings.sortMode = next;
     saveSortMode(next);
     render();
     showToast(
       next === "created_asc"
         ? "按创建时间正序（最早在前）"
-        : next === "created_desc"
-        ? "按创建时间倒序（最新在前）"
-        : "已恢复默认手动排序"
+        : "按创建时间倒序（最新在前）"
     );
+    void api.saveSettings(state.settings).catch(() => {});
   });
 
   const openManageTagModal = (tag: string) => {
@@ -5114,6 +5086,10 @@ async function bootstrap() {
     ]);
     state.platform = platform;
     state.settings = settings;
+    state.sortMode = normalizeSortMode(
+      settings.sortMode ?? window.localStorage.getItem(SORT_MODE_STORAGE_KEY)
+    );
+    saveSortMode(state.sortMode);
     state.todos = todos;
     state.medications = medications;
     state.trash = trash;
