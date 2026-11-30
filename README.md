@@ -1,4 +1,4 @@
-# QuickTodo (`v1.8.0`)
+# QuickTodo (`v1.8.1`)
 
 现代跨平台「随手记待办 + 每日吃药提醒」工具，基于 **Tauri 2.0（Rust + TypeScript/HTML）** 构建：一套核心业务逻辑与一套界面代码，同时支持 **Windows 桌面端** 与 **Android 手机端**，通过 **WebDAV** 实现安全的多端双向同步。
 
