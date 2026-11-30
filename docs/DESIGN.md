@@ -93,7 +93,7 @@ QuickTodo 是一款基于 **Tauri 2.0（Rust 后端 + TypeScript/HTML/CSS 共享
 ## 3. 跨端提醒架构
 
 ### 3.1 Windows 桌面端
-- **窗口与托盘**（`src-tauri/src/desktop.rs`）：系统托盘常驻、关闭窗口隐藏到托盘、全局快捷键（默认 `Alt+Q`）智能呼出（若窗口未显示、已最小化或被其他窗口遮挡不在前台，单次按键立即拉到前台并聚焦输入框；仅在窗口已处于前台时再次按下才隐藏到托盘）、`Esc` 逐层关闭弹窗/清空草稿/隐藏窗口、开机自启附带 `--minimized` 参数。
+- **窗口与托盘**（`src-tauri/src/desktop.rs`）：主窗口默认 `visible: false`，待前端首屏渲染完成后通过 `notify_frontend_ready` 显示（彻底消除冷启动白屏窗口及 `--minimized` 开机自启白框闪烁）；系统托盘常驻、关闭窗口隐藏到托盘、全局快捷键（默认 `Alt+Q`）智能呼出（若窗口未显示、已最小化或被其他窗口遮挡不在前台，单次按键立即拉到前台并聚焦输入框；仅在窗口已处于前台时再次按下才隐藏到托盘）、`Esc` 逐层关闭弹窗/清空草稿/隐藏窗口、开机自启附带 `--minimized` 参数。
 - **后台提醒轮询与音频唤醒**（`src-tauri/src/lib.rs` + `src/main.ts`）：每 10 秒检查一次，提醒到点时：
   - 自动调用 `desktop::alert_reminder_window` 将隐藏在托盘的窗口拉到前台并触发原生 `MessageBeep(0x40)` 系统提示音，同时前端通过 **Web Audio API** 播放清脆双遍三音阶提醒铃声（无外部音频依赖），确保无论是否装 MSI 或是否处于专注模式都有明确声音提示。
   - 普通待办到达 `reminderAt` → 发送系统通知并触发前端 `quicktodo://reminder` 横幅（支持标记完成 / 推迟 10 分钟）。

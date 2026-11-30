@@ -749,6 +749,18 @@ pub fn hide_main_window(app: AppHandle) {
 }
 
 #[tauri::command]
+pub fn notify_frontend_ready(app: AppHandle, state: State<'_, AppState>) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use std::sync::atomic::Ordering;
+        if !state.ready_shown.swap(true, Ordering::SeqCst) && !state.start_minimized {
+            crate::desktop::show_main_window(&app);
+        }
+    }
+    let _ = (&app, &state);
+}
+
+#[tauri::command]
 pub fn play_system_beep() {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     crate::desktop::play_system_beep();

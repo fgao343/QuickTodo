@@ -5131,6 +5131,7 @@ async function bootstrap() {
       : "本地模式";
     applyTheme(settings.theme);
     render();
+    void api.notifyFrontendReady();
     focusQuickInput();
 
     void api.ensureNotificationPermission();
@@ -5180,6 +5181,7 @@ async function bootstrap() {
         String(err)
       )}</div>`;
     }
+    void api.notifyFrontendReady();
   }
 }
 

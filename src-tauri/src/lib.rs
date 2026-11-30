@@ -16,6 +16,7 @@ use crate::models::{
 use crate::storage::Storage;
 use chrono::{Datelike, Local, Utc};
 use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -27,6 +28,8 @@ pub struct AppState {
     pub store: Mutex<TodoStoreData>,
     pub settings: Mutex<AppSettings>,
     pub sync_lock: tokio::sync::Mutex<()>,
+    pub start_minimized: bool,
+    pub ready_shown: AtomicBool,
 }
 
 fn med_matches_today(med: &MedicationPlan) -> bool {
@@ -218,11 +221,15 @@ pub fn run() {
             #[cfg(target_os = "android")]
             mobile_reminders::reschedule_all(app.handle(), &store.items);
 
+            let start_minimized = std::env::args().any(|a| a == "--minimized");
+
             app.manage(AppState {
                 storage,
                 store: Mutex::new(store),
                 settings: Mutex::new(settings.clone()),
                 sync_lock: tokio::sync::Mutex::new(()),
+                start_minimized,
+                ready_shown: AtomicBool::new(false),
             });
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -232,7 +239,6 @@ pub fn run() {
                 desktop::set_always_on_top(handle, settings.always_on_top);
                 let _ = desktop::register_shortcut(handle, &settings.global_shortcut);
 
-                let start_minimized = std::env::args().any(|a| a == "--minimized");
                 if start_minimized {
                     desktop::hide_main_window(handle);
                 }
@@ -280,6 +286,7 @@ pub fn run() {
             commands::save_settings,
             commands::set_always_on_top,
             commands::hide_main_window,
+            commands::notify_frontend_ready,
             commands::play_system_beep,
             commands::open_data_dir,
             commands::test_webdav,

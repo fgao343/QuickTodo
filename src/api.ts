@@ -228,6 +228,7 @@ export const api = {
   setAlwaysOnTop: (enabled: boolean) =>
     invoke<boolean>("set_always_on_top", { enabled }),
   hideMainWindow: () => invoke<void>("hide_main_window"),
+  notifyFrontendReady: () => invoke<void>("notify_frontend_ready"),
   playSystemBeep: () => invoke<void>("play_system_beep"),
   openDataDir: () => invoke<void>("open_data_dir"),
   testWebDav: (config: WebDavConfig) =>
