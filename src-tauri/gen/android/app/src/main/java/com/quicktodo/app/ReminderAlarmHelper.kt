@@ -19,6 +19,7 @@ import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -63,6 +64,10 @@ object ReminderAlarmHelper {
   private var activeFocusRequest: AudioFocusRequest? = null
   private var activePlayToken: Long = 0L
   private var activeIsLooping: Boolean = false
+  @Volatile
+  internal var activeForegroundNotifId: Int = -1
+  @Volatile
+  internal var removeForegroundOnDestroy: Boolean = false
 
   fun setReminderSound(context: Context, soundId: String) {
     val clean = when (soundId.trim().lowercase(Locale.US)) {
@@ -580,6 +585,12 @@ object ReminderAlarmHelper {
       .setContentIntent(openIntent)
       .setDeleteIntent(stopIntent)
       .setFullScreenIntent(fullScreenPendingIntent, true)
+      .addExtras(
+        Bundle().apply {
+          putString(EXTRA_TODO_ID, todoId)
+          putString(EXTRA_SLOT, slot)
+        }
+      )
 
     if (silentChannel) {
       builder.setSilent(true)
@@ -652,6 +663,54 @@ object ReminderAlarmHelper {
     if (existing != null) {
       alarmManager.cancel(existing)
       existing.cancel()
+    }
+  }
+
+  fun dismissNotificationAndSnooze(context: Context, notifId: Int) {
+    if (notifId <= 0) return
+    val snoozeId = notifId + 100000
+    cancelSingleAlarm(context, snoozeId)
+    if (activeForegroundNotifId == notifId || activeForegroundNotifId == snoozeId) {
+      removeForegroundOnDestroy = true
+      stopAllAlertEffects(context)
+      try {
+        context.stopService(Intent(context, ReminderPlaybackService::class.java))
+      } catch (_: Exception) {
+      }
+    }
+    try {
+      val nmc = NotificationManagerCompat.from(context)
+      nmc.cancel(notifId)
+      nmc.cancel(snoozeId)
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun dismissActiveNotificationsBySlot(context: Context, slot: String) {
+    if (slot.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+    try {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+      for (sbn in nm.activeNotifications) {
+        val sbnSlot = sbn.notification?.extras?.getString(EXTRA_SLOT) ?: ""
+        if (sbnSlot == slot) {
+          dismissNotificationAndSnooze(context, sbn.id)
+        }
+      }
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun dismissActiveNotificationsByTodoId(context: Context, todoId: String) {
+    if (todoId.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+    try {
+      val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+      for (sbn in nm.activeNotifications) {
+        val sbnTodoId = sbn.notification?.extras?.getString(EXTRA_TODO_ID) ?: ""
+        if (sbnTodoId == todoId) {
+          dismissNotificationAndSnooze(context, sbn.id)
+        }
+      }
+    } catch (_: Exception) {
     }
   }
 
@@ -736,18 +795,23 @@ object ReminderAlarmHelper {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     val oldJson = prefs.getString(KEY_ALARMS_JSON, "[]") ?: "[]"
+    val oldNotifEntries = HashMap<Int, JSONObject>()
     try {
       val oldArr = JSONArray(oldJson)
       for (i in 0 until oldArr.length()) {
         val obj = oldArr.optJSONObject(i) ?: continue
         val oldId = obj.optInt("notifId", -1)
-        if (oldId > 0) cancelSingleAlarm(context, oldId)
+        if (oldId > 0) {
+          cancelSingleAlarm(context, oldId)
+          oldNotifEntries[oldId] = obj
+        }
       }
     } catch (_: Exception) {
     }
 
     val now = System.currentTimeMillis()
     val saved = JSONArray()
+    val stillPendingNotifIds = HashSet<Int>()
     var count = 0
 
     try {
@@ -781,14 +845,23 @@ object ReminderAlarmHelper {
           for (j in 0 until dailyTimes.length()) {
             val slot = dailyTimes.optString(j, "").trim()
             if (slot.isEmpty()) continue
+            val notifId = stableId("$id#$slot")
+            val isCheckedToday = checkedToday.contains(slot)
+            if (isCheckedToday) {
+              // Dose checked off today: clear any lingering notification & snooze alarm for this slot
+              dismissNotificationAndSnooze(context, notifId)
+              dismissActiveNotificationsBySlot(context, slot)
+            } else {
+              stillPendingNotifIds.add(notifId)
+            }
+
             val nextMs = computeNextSlotTriggerMs(
               slot,
               effRule,
               anchorMs,
-              skipToday = checkedToday.contains(slot)
+              skipToday = isCheckedToday
             ) ?: continue
 
-            val notifId = stableId("$id#$slot")
             val notifTitle = if (customBody.isNotEmpty()) title else "💊 QuickTodo 吃药提醒"
             val body = if (customBody.isNotEmpty()) {
               customBody
@@ -824,8 +897,16 @@ object ReminderAlarmHelper {
             count++
           }
         } else {
+          val notifId = stableId(id)
           var triggerAtMs = anchorMs
           if (triggerAtMs <= 0L) continue
+          if (triggerAtMs > now + 30_000L) {
+            // Reminder is in the future (e.g. snoozed or repeating todo checked off): clear any old alert
+            dismissNotificationAndSnooze(context, notifId)
+            dismissActiveNotificationsByTodoId(context, id)
+          } else {
+            stillPendingNotifIds.add(notifId)
+          }
           if (triggerAtMs <= now) {
             if (repeatRule.isNotEmpty()) {
               triggerAtMs = computeNextRepeatMs(triggerAtMs, repeatRule) ?: continue
@@ -834,7 +915,6 @@ object ReminderAlarmHelper {
             }
           }
 
-          val notifId = stableId(id)
           val body = if (note.isEmpty()) head else "$head\n$note"
           scheduleSingleAlarm(
             context,
@@ -864,6 +944,17 @@ object ReminderAlarmHelper {
         }
       }
     } catch (_: Exception) {
+    }
+
+    // Dismiss notifications for any previously scheduled reminder that is now completed, disabled, or deleted
+    for ((oldId, oldObj) in oldNotifEntries) {
+      if (!stillPendingNotifIds.contains(oldId)) {
+        dismissNotificationAndSnooze(context, oldId)
+        val oldTodoId = oldObj.optString("id", "")
+        if (oldTodoId.isNotEmpty()) {
+          dismissActiveNotificationsByTodoId(context, oldTodoId)
+        }
+      }
     }
 
     prefs.edit().putString(KEY_ALARMS_JSON, saved.toString()).apply()
@@ -1036,6 +1127,7 @@ class ReminderPlaybackService : Service() {
       silentChannel = true
     )
 
+    ReminderAlarmHelper.removeForegroundOnDestroy = false
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         startForeground(
@@ -1046,7 +1138,9 @@ class ReminderPlaybackService : Service() {
       } else {
         startForeground(notifId, notification)
       }
+      ReminderAlarmHelper.activeForegroundNotifId = notifId
     } catch (_: Exception) {
+      ReminderAlarmHelper.activeForegroundNotifId = -1
       NotificationManagerCompat.from(this).notify(notifId, notification)
     }
 
@@ -1065,6 +1159,7 @@ class ReminderPlaybackService : Service() {
   }
 
   private fun detachAndStop() {
+    ReminderAlarmHelper.activeForegroundNotifId = -1
     try {
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
         stopForeground(STOP_FOREGROUND_DETACH)
@@ -1075,6 +1170,23 @@ class ReminderPlaybackService : Service() {
     } catch (_: Exception) {
     }
     stopSelf()
+  }
+
+  override fun onDestroy() {
+    ReminderAlarmHelper.activeForegroundNotifId = -1
+    if (ReminderAlarmHelper.removeForegroundOnDestroy) {
+      ReminderAlarmHelper.removeForegroundOnDestroy = false
+      try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+          stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+          @Suppress("DEPRECATION")
+          stopForeground(true)
+        }
+      } catch (_: Exception) {
+      }
+    }
+    super.onDestroy()
   }
 }
 
