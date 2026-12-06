@@ -1,5 +1,6 @@
 use crate::models::{
-    extract_tags, new_short_id, now_utc_iso, parse_utc, MedicationPlan, TodoItem, TodoStoreData,
+    extract_tags, new_short_id, normalize_repeat_rule, now_utc_iso, parse_every_n_days, parse_utc,
+    MedicationPlan, TodoItem, TodoStoreData,
 };
 use chrono::{Local, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
@@ -39,23 +40,39 @@ fn parse_reminder_local_to_utc(local_str: &str) -> Option<String> {
     )
 }
 
-fn repeat_rule_label(rule: &str) -> &'static str {
+fn repeat_rule_label(rule: &str) -> String {
+    if let Some(n) = parse_every_n_days(rule) {
+        return format!("每{}天", n);
+    }
     match rule {
-        "daily" => "每天",
-        "weekdays" => "工作日",
-        "weekly" => "每周",
-        "monthly" => "每月",
-        _ => "",
+        "daily" => "每天".to_string(),
+        "weekdays" => "工作日".to_string(),
+        "weekly" => "每周".to_string(),
+        "monthly" => "每月".to_string(),
+        _ => String::new(),
     }
 }
 
 fn parse_repeat_rule_label(label: &str) -> Option<String> {
-    match label.trim().to_lowercase().as_str() {
+    let clean = label.trim().to_lowercase();
+    match clean.as_str() {
         "每天" | "daily" => Some("daily".to_string()),
         "工作日" | "weekdays" => Some("weekdays".to_string()),
         "每周" | "weekly" => Some("weekly".to_string()),
         "每月" | "monthly" => Some("monthly".to_string()),
-        _ => None,
+        "隔天" => Some("every:2".to_string()),
+        _ => {
+            if let Some(rest) = clean.strip_prefix("每") {
+                let digits = rest
+                    .trim_end_matches("一次")
+                    .trim_end_matches("天")
+                    .trim();
+                if let Ok(n) = digits.parse::<i64>() {
+                    return normalize_repeat_rule(Some(format!("every:{}", n)));
+                }
+            }
+            normalize_repeat_rule(Some(clean))
+        }
     }
 }
 
@@ -135,6 +152,11 @@ pub fn export_markdown(items: &[TodoItem], medications: &[MedicationPlan]) -> St
             let lbl = repeat_rule_label(&med.repeat_rule);
             if !lbl.is_empty() {
                 parts.push(format!("🔁{}", lbl));
+            }
+            if let Some(ref sd) = med.start_date {
+                if !sd.trim().is_empty() {
+                    parts.push(format!("起{}", sd.trim()));
+                }
             }
             if !med.note.trim().is_empty() {
                 parts.push(format!("（{}）", med.note.trim()));
@@ -450,5 +472,15 @@ mod tests {
         assert_eq!(store.items[1].title, "整理周报");
         assert_eq!(store.items[1].tags, vec!["工作".to_string()]);
         assert_eq!(store.items[1].note, "记得贴数据图");
+
+        // Verify every-N-days repeat roundtrip in markdown
+        let edited2 = edited + "\n- [ ] 浇花 🔁每2天\n- [ ] 换水 🔁隔天\n";
+        assert!(merge_external_markdown(&mut store, &edited2));
+        let water = store.items.iter().find(|i| i.title == "浇花").unwrap();
+        assert_eq!(water.repeat_rule.as_deref(), Some("every:2"));
+        let change = store.items.iter().find(|i| i.title == "换水").unwrap();
+        assert_eq!(change.repeat_rule.as_deref(), Some("every:2"));
+        let exported = export_markdown(&store.items, &store.medications);
+        assert!(exported.contains("浇花 🔁每2天"));
     }
 }

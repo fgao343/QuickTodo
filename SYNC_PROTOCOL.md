@@ -1,15 +1,15 @@
-# QuickTodo 跨端同步协议规范 (`v1.8.1`)
+# QuickTodo 跨端同步协议规范 (`v1.8.2`)
 
 Windows 与 Android 客户端共用完全一致的数据结构与 **三方合并（Three-Way Merge）** 算法，通过 WebDAV 同步，云端 `todos.json` **只保留当前真实存在的待办与吃药计划，彻底不包含 `tombstones` 或已删除残留**。
 
 ## 1. 云端同步文件（WebDAV 远程目录）
 
 1. `todos.json`：纯净的当前数据（UTF-8），包含：
-   - `items`：当前真实普通待办列表（无 `tombstones`，无 `isDeleted`）。
-   - `medications`：当前吃药计划列表（含每种药的 `dailyTimes`、`dosage`、`repeatRule`、`enabled` 及最近 90 天按日/按时段 `checkins` 打卡记录；为空时不序列化）。
+   - `items`：当前真实普通待办列表（无 `tombstones`，无 `isDeleted`；`repeatRule` 支持 `daily / weekdays / weekly / monthly / every:<N>`）。
+   - `medications`：当前吃药计划列表（含每种药的 `dailyTimes`、`dosage`、`repeatRule`（含 `every:<N>`）、可选 `startDate`（`YYYY-MM-DD` 周期锚点）、`enabled` 及最近 90 天按日/按时段 `checkins` 打卡记录；为空时不序列化）。
 2. `todos.md`：人类可读的 Markdown 清单（UTF-8）：
-   - 若存在吃药计划，会在顶部导出只读概览段 `## 💊 每日吃药`（使用 `- 💊 ...` 格式，避免外部编辑时被误识别为普通待办）。
-   - 普通待办部分（`- [ ]` / `- [x]`）支持外部直接编辑并在同步时自动双向合并。
+   - 若存在吃药计划，会在顶部导出只读概览段 `## 💊 每日吃药`（使用 `- 💊 ...` 格式，周期导出为 `🔁每N天` 并附注起始日，避免外部编辑时被误识别为普通待办）。
+   - 普通待办部分（`- [ ]` / `- [x]`）支持外部直接编辑并在同步时自动双向合并（支持 `🔁每N天` / `🔁隔天` 解析）。
 
 ## 2. 仅本地保留的文件（绝不上传云端）
 
@@ -29,7 +29,7 @@ Windows 与 Android 客户端共用完全一致的数据结构与 **三方合并
 
 ### 3.2 吃药计划 (`medications`) 与打卡记录 (`checkins`)
 对所有药品 `id` 沿用与待办相同的增删三方判定；当某药品在两端都存在时：
-- **基础属性**（药名、剂量、备注、提醒时段、周期、启停开关）：以 `updatedAt` 较新的一端为准。
+- **基础属性**（药名、剂量、备注、提醒时段、周期、开始日期 `startDate`、启停开关）：以 `updatedAt` 较新的一端为准。
 - **每日打卡记录 (`checkins[dateKey][slot]`)**：逐日逐时段做独立三方合并：
   - 两端分别在不同时间点（如电脑打了 `08:30`，手机锁屏打了 `12:30`）打卡 → **自动合并保留双方打卡，绝不互相覆盖**；
   - 若某时段在 `base` 中已打卡，但其中一端主动撤销打卡 → 采纳撤销。

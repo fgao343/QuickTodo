@@ -12,17 +12,22 @@ import type {
   TrashItem,
 } from "./types";
 import {
+  dateKeyDiffDays,
   escapeHtml,
   formatClockTime,
   formatHHMM,
+  formatMedSchedulePreview,
   formatNotePreview,
   formatReminderLabel,
   formatShortDateTime,
   fromLocalDatetimeInput,
+  makeEveryNDaysRule,
+  parseEveryNDays,
   presetReminderIso,
   renderInlineMarkdown,
   renderMarkdownHtml,
   repeatRuleText,
+  shiftDateKey,
   toDateKey,
   toLocalDatetimeInput,
   todoOccursOnDate,
@@ -38,6 +43,8 @@ interface MedDraftRow {
   note: string;
   dailyTimes: string[];
   repeatRule: MedRepeatRule;
+  intervalDays: number;
+  startDate: string;
   enabled: boolean;
 }
 
@@ -53,6 +60,7 @@ interface TodoEditDraft {
   newTagInput: string;
   remLocal: string;
   repeatRule: string;
+  repeatDays: number;
   isPinned: boolean;
 }
 
@@ -99,6 +107,7 @@ interface UIState {
   quickPinned: boolean;
   quickReminderAt: string | null;
   quickRepeatRule: RepeatRule;
+  quickRepeatDays: number;
   showQuickReminderPopover: boolean;
   editingId: string | null;
   detailMode: "view" | "edit";
@@ -160,6 +169,7 @@ const state: UIState = {
   quickPinned: false,
   quickReminderAt: null,
   quickRepeatRule: null,
+  quickRepeatDays: 2,
   showQuickReminderPopover: false,
   editingId: null,
   detailMode: "view",
@@ -478,6 +488,18 @@ function formatDosage(qty: string, unit: string): string {
   return q || u;
 }
 
+function medRuleNeedsAnchor(rule: string): boolean {
+  return (
+    parseEveryNDays(rule) !== null || rule === "weekly" || rule === "monthly"
+  );
+}
+
+function clampIntervalDays(raw: string | number, fallback = 2): number {
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n) || n < 2) return fallback;
+  return Math.min(365, n);
+}
+
 function makeBlankMedRow(): MedDraftRow {
   return {
     tempKey: nextMedTempKey(),
@@ -488,12 +510,20 @@ function makeBlankMedRow(): MedDraftRow {
     note: "",
     dailyTimes: ["08:30"],
     repeatRule: "daily",
+    intervalDays: 2,
+    startDate: toDateKey(new Date()),
     enabled: true,
   };
 }
 
 function medPlanToDraftRow(m: MedicationPlan): MedDraftRow {
   const { qty, unit } = parseDosage(m.dosage);
+  const everyN = parseEveryNDays(m.repeatRule);
+  const createdDate = m.createdAt ? new Date(m.createdAt) : null;
+  const fallbackDate =
+    createdDate && !Number.isNaN(createdDate.getTime())
+      ? toDateKey(createdDate)
+      : toDateKey(new Date());
   return {
     tempKey: nextMedTempKey(),
     id: m.id,
@@ -503,6 +533,8 @@ function medPlanToDraftRow(m: MedicationPlan): MedDraftRow {
     note: m.note || "",
     dailyTimes: m.dailyTimes.length > 0 ? [...m.dailyTimes] : ["08:30"],
     repeatRule: (m.repeatRule || "daily") as MedRepeatRule,
+    intervalDays: everyN ?? 2,
+    startDate: m.startDate?.trim() || fallbackDate,
     enabled: m.enabled,
   };
 }
@@ -556,12 +588,30 @@ function captureExpandedMedRowFromDom() {
   const unitEl = document.getElementById("med-mgr-unit") as HTMLInputElement | null;
   const noteEl = document.getElementById("med-mgr-note") as HTMLInputElement | null;
   const repEl = document.getElementById("med-mgr-repeat") as HTMLSelectElement | null;
+  const intervalEl = document.getElementById(
+    "med-mgr-interval"
+  ) as HTMLInputElement | null;
+  const startEl = document.getElementById(
+    "med-mgr-start-date"
+  ) as HTMLInputElement | null;
   const enEl = document.getElementById("med-mgr-enabled") as HTMLInputElement | null;
   if (nameEl) row.name = nameEl.value;
   if (qtyEl) row.doseQty = qtyEl.value;
   if (unitEl) row.doseUnit = unitEl.value;
   if (noteEl) row.note = noteEl.value;
-  if (repEl) row.repeatRule = (repEl.value || "daily") as MedRepeatRule;
+  if (intervalEl && intervalEl.value.trim()) {
+    row.intervalDays = clampIntervalDays(intervalEl.value, row.intervalDays || 2);
+  }
+  if (startEl && startEl.value.trim()) {
+    row.startDate = startEl.value.trim();
+  }
+  if (repEl) {
+    if (repEl.value === "every") {
+      row.repeatRule = makeEveryNDaysRule(row.intervalDays || 2);
+    } else {
+      row.repeatRule = (repEl.value || "daily") as MedRepeatRule;
+    }
+  }
   if (enEl) row.enabled = enEl.checked;
 }
 
@@ -1101,16 +1151,30 @@ function medOccursOnDate(med: MedicationPlan, dateKey: string): boolean {
   if (!med.enabled || !med.dailyTimes || med.dailyTimes.length === 0) {
     return false;
   }
-  const anchor = new Date(med.createdAt);
-  if (!Number.isNaN(anchor.getTime())) {
-    const createdKey = toDateKey(anchor);
-    const hasExplicitCheckin = Boolean(
-      med.checkins?.[dateKey] && Object.keys(med.checkins[dateKey]).length > 0
-    );
-    if (dateKey < createdKey && !hasExplicitCheckin) {
-      return false;
-    }
+  const createdObj = med.createdAt ? new Date(med.createdAt) : null;
+  const createdKey =
+    createdObj && !Number.isNaN(createdObj.getTime())
+      ? toDateKey(createdObj)
+      : null;
+  const startKey =
+    med.startDate && /^\d{4}-\d{2}-\d{2}$/.test(med.startDate.trim())
+      ? med.startDate.trim()
+      : null;
+  const anchorKey = startKey || createdKey;
+  const floorKey =
+    createdKey && startKey
+      ? createdKey > startKey
+        ? createdKey
+        : startKey
+      : createdKey || startKey;
+
+  const hasExplicitCheckin = Boolean(
+    med.checkins?.[dateKey] && Object.keys(med.checkins[dateKey]).length > 0
+  );
+  if (floorKey && dateKey < floorKey && !hasExplicitCheckin) {
+    return false;
   }
+
   const [y, m, d] = dateKey.split("-").map(Number);
   const target = new Date(y, m - 1, d, 0, 0, 0, 0);
   const rule = med.repeatRule || "daily";
@@ -1119,13 +1183,23 @@ function medOccursOnDate(med: MedicationPlan, dateKey: string): boolean {
     const dow = target.getDay();
     return dow >= 1 && dow <= 5;
   }
-  if (Number.isNaN(anchor.getTime())) return true;
+
+  const everyN = parseEveryNDays(rule);
+  if (everyN !== null) {
+    if (!anchorKey) return true;
+    const diff = dateKeyDiffDays(dateKey, anchorKey);
+    return diff >= 0 && diff % everyN === 0;
+  }
+
+  if (!anchorKey) return true;
+  const [ay, am, ad] = anchorKey.split("-").map(Number);
+  const anchorDate = new Date(ay, am - 1, ad, 0, 0, 0, 0);
   if (rule === "weekly") {
-    return target.getDay() === anchor.getDay();
+    return target.getDay() === anchorDate.getDay();
   }
   if (rule === "monthly") {
     const lastDay = new Date(y, m, 0).getDate();
-    return target.getDate() === Math.min(anchor.getDate(), lastDay);
+    return target.getDate() === Math.min(ad, lastDay);
   }
   return true;
 }
@@ -1305,7 +1379,11 @@ function renderMedicationCard(): string {
             .map((m) => {
               const repTxt =
                 m.repeatRule && m.repeatRule !== "daily"
-                  ? ` · ${repeatRuleText(m.repeatRule)}`
+                  ? ` · ${repeatRuleText(m.repeatRule)}${
+                      m.startDate && medRuleNeedsAnchor(m.repeatRule)
+                        ? `（起 ${m.startDate.slice(5)}）`
+                        : ""
+                    }`
                   : "";
               return `
                 <div class="med-manage-row ${
@@ -1468,6 +1546,7 @@ function renderMedModal(): string {
                       <label>服药周期</label>
                       <select class="input" id="med-mgr-repeat">
                         <option value="daily" ${row.repeatRule === "daily" ? "selected" : ""}>每天</option>
+                        <option value="every" ${parseEveryNDays(row.repeatRule) !== null ? "selected" : ""}>每 N 天一次</option>
                         <option value="weekdays" ${row.repeatRule === "weekdays" ? "selected" : ""}>工作日</option>
                         <option value="weekly" ${row.repeatRule === "weekly" ? "selected" : ""}>每周</option>
                         <option value="monthly" ${row.repeatRule === "monthly" ? "selected" : ""}>每月</option>
@@ -1483,6 +1562,62 @@ function renderMedModal(): string {
                       />
                     </div>
                   </div>
+
+                  ${
+                    parseEveryNDays(row.repeatRule) !== null
+                      ? `
+                  <div class="field">
+                    <label>周期天数</label>
+                    <div class="interval-inline">
+                      <span>每</span>
+                      <input
+                        class="input interval-num-input"
+                        type="number"
+                        min="2"
+                        max="365"
+                        step="1"
+                        id="med-mgr-interval"
+                        value="${row.intervalDays}"
+                      />
+                      <span>天一次</span>
+                      <div class="row-wrap">
+                        <button type="button" class="unit-chip ${row.intervalDays === 2 ? "active" : ""}" data-mgr-interval="2">隔天</button>
+                        <button type="button" class="unit-chip ${row.intervalDays === 3 ? "active" : ""}" data-mgr-interval="3">每3天</button>
+                        <button type="button" class="unit-chip ${row.intervalDays === 4 ? "active" : ""}" data-mgr-interval="4">每4天</button>
+                      </div>
+                    </div>
+                  </div>
+                  `
+                      : ""
+                  }
+
+                  ${
+                    medRuleNeedsAnchor(row.repeatRule)
+                      ? (() => {
+                          const todayKey = toDateKey(new Date());
+                          const tomorrowKey = shiftDateKey(todayKey, 1);
+                          const effectiveStart = row.startDate || todayKey;
+                          return `
+                  <div class="field">
+                    <label>开始日期（首次服药日）</label>
+                    <div class="date-anchor-row">
+                      <input
+                        class="input"
+                        type="date"
+                        id="med-mgr-start-date"
+                        value="${escapeHtml(effectiveStart)}"
+                      />
+                      <button type="button" class="unit-chip ${effectiveStart === todayKey ? "active" : ""}" data-mgr-start="${todayKey}">今天</button>
+                      <button type="button" class="unit-chip ${effectiveStart === tomorrowKey ? "active" : ""}" data-mgr-start="${tomorrowKey}">明天</button>
+                    </div>
+                    <div class="med-schedule-preview" id="med-mgr-schedule-preview">🗓 ${escapeHtml(
+                      formatMedSchedulePreview(row.repeatRule, effectiveStart, 3)
+                    )}</div>
+                  </div>
+                  `;
+                        })()
+                      : ""
+                  }
 
                   <label class="switch-row">
                     <span>启用提醒（停药时关掉可保留配置）</span>
@@ -1642,6 +1777,7 @@ function renderTodoCard(item: TodoItem): string {
 }
 
 function makeTodoEditDraft(item: TodoItem): TodoEditDraft {
+  const everyN = parseEveryNDays(item.repeatRule);
   return {
     title: item.title,
     note: item.note,
@@ -1649,6 +1785,7 @@ function makeTodoEditDraft(item: TodoItem): TodoEditDraft {
     newTagInput: "",
     remLocal: toLocalDatetimeInput(item.reminderAt),
     repeatRule: item.repeatRule ?? "",
+    repeatDays: everyN ?? 2,
     isPinned: item.isPinned,
   };
 }
@@ -1678,11 +1815,28 @@ function captureEditDraftFromDom() {
   const repEl = document.getElementById(
     "edit-repeat"
   ) as HTMLSelectElement | null;
+  const repDaysEl = document.getElementById(
+    "edit-repeat-days"
+  ) as HTMLInputElement | null;
   if (titleEl) state.editDraft.title = titleEl.value;
   if (noteEl) state.editDraft.note = noteEl.value;
   if (tagsEl) state.editDraft.newTagInput = tagsEl.value;
   if (remEl) state.editDraft.remLocal = remEl.value;
-  if (repEl) state.editDraft.repeatRule = repEl.value;
+  if (repDaysEl && repDaysEl.value.trim()) {
+    state.editDraft.repeatDays = clampIntervalDays(
+      repDaysEl.value,
+      state.editDraft.repeatDays || 2
+    );
+  }
+  if (repEl) {
+    if (repEl.value === "every") {
+      state.editDraft.repeatRule = makeEveryNDaysRule(
+        state.editDraft.repeatDays || 2
+      );
+    } else {
+      state.editDraft.repeatRule = repEl.value;
+    }
+  }
 }
 
 function openTodoDetail(
@@ -1994,11 +2148,34 @@ function renderEditModal(): string {
           <select class="input" id="edit-repeat">
             <option value="" ${!draft.repeatRule ? "selected" : ""}>不重复</option>
             <option value="daily" ${draft.repeatRule === "daily" ? "selected" : ""}>🔁 每天</option>
+            <option value="every" ${parseEveryNDays(draft.repeatRule) !== null ? "selected" : ""}>🔁 每 N 天</option>
             <option value="weekdays" ${draft.repeatRule === "weekdays" ? "selected" : ""}>🔁 工作日</option>
             <option value="weekly" ${draft.repeatRule === "weekly" ? "selected" : ""}>🔁 每周</option>
             <option value="monthly" ${draft.repeatRule === "monthly" ? "selected" : ""}>🔁 每月</option>
           </select>
         </div>
+        ${
+          parseEveryNDays(draft.repeatRule) !== null
+            ? `
+        <div class="interval-inline">
+          <span>每</span>
+          <input
+            class="input interval-num-input"
+            type="number"
+            min="2"
+            max="365"
+            step="1"
+            id="edit-repeat-days"
+            value="${draft.repeatDays}"
+          />
+          <span>天一次</span>
+          <button type="button" class="unit-chip ${draft.repeatDays === 2 ? "active" : ""}" data-edit-interval="2">隔天</button>
+          <button type="button" class="unit-chip ${draft.repeatDays === 3 ? "active" : ""}" data-edit-interval="3">每3天</button>
+          <button type="button" class="unit-chip ${draft.repeatDays === 4 ? "active" : ""}" data-edit-interval="4">每4天</button>
+        </div>
+        `
+            : ""
+        }
       </div>
     `;
   }
@@ -2306,7 +2483,7 @@ function renderSettingsModal(): string {
           ${bodyHtml}
         </div>
         <div class="modal-footer">
-          <span class="hint">QuickTodo v1.8.1</span>
+          <span class="hint">QuickTodo v1.8.2</span>
           <div class="row-wrap">
             <button class="btn" id="settings-cancel-btn">取消</button>
             <button class="btn primary" id="settings-save-btn">保存设置</button>
@@ -2536,14 +2713,20 @@ function renderCalendarBoard(): string {
       dots.push(`<span class="cal-dot ${hasOneOff ? "" : "repeat"}"></span>`);
     }
 
-    // Medication dot: at most 1 subtle status dot, only for today & past active days (never spam future days)
-    if (medEntries.length > 0 && key <= todayKey) {
-      const allMedDone = medEntries.every((e) => e.group.allDone);
-      const anyMedOverdue = medEntries.some((e) => e.group.overdue);
-      if (allMedDone) {
-        dots.push(`<span class="cal-dot done"></span>`);
-      } else if (anyMedOverdue) {
-        dots.push(`<span class="cal-dot missed"></span>`);
+    // Medication dot: show a dot on any day with scheduled medications (past, today, or future)
+    if (medEntries.length > 0) {
+      if (key <= todayKey) {
+        const allMedDone = medEntries.every((e) => e.group.allDone);
+        const anyMedOverdue = medEntries.some((e) => e.group.overdue);
+        if (allMedDone) {
+          dots.push(`<span class="cal-dot done"></span>`);
+        } else if (anyMedOverdue) {
+          dots.push(`<span class="cal-dot missed"></span>`);
+        } else {
+          dots.push(`<span class="cal-dot med-scheduled"></span>`);
+        }
+      } else {
+        dots.push(`<span class="cal-dot med-scheduled"></span>`);
       }
     }
 
@@ -2919,10 +3102,32 @@ function render() {
             <select class="input" id="quick-repeat-select">
               <option value="" ${!state.quickRepeatRule ? "selected" : ""}>不重复</option>
               <option value="daily" ${state.quickRepeatRule === "daily" ? "selected" : ""}>🔁 每天</option>
+              <option value="every" ${parseEveryNDays(state.quickRepeatRule) !== null ? "selected" : ""}>🔁 每 N 天</option>
               <option value="weekdays" ${state.quickRepeatRule === "weekdays" ? "selected" : ""}>🔁 工作日</option>
               <option value="weekly" ${state.quickRepeatRule === "weekly" ? "selected" : ""}>🔁 每周</option>
               <option value="monthly" ${state.quickRepeatRule === "monthly" ? "selected" : ""}>🔁 每月</option>
             </select>
+            ${
+              parseEveryNDays(state.quickRepeatRule) !== null
+                ? `
+            <div class="interval-inline">
+              <span>每</span>
+              <input
+                class="input interval-num-input"
+                type="number"
+                min="2"
+                max="365"
+                step="1"
+                id="quick-repeat-days"
+                value="${state.quickRepeatDays}"
+              />
+              <span>天</span>
+              <button type="button" class="unit-chip ${state.quickRepeatDays === 2 ? "active" : ""}" data-quick-interval="2">隔天</button>
+              <button type="button" class="unit-chip ${state.quickRepeatDays === 3 ? "active" : ""}" data-quick-interval="3">每3天</button>
+            </div>
+            `
+                : ""
+            }
             <div class="row">
               <button class="btn sm" id="quick-rem-clear">清除</button>
               <button class="btn sm primary" id="quick-rem-apply">确定</button>
@@ -3369,6 +3574,57 @@ function bindEvents() {
       render();
     });
 
+  const readQuickRepeatFromDom = (): RepeatRule => {
+    const repSel = document.getElementById(
+      "quick-repeat-select"
+    ) as HTMLSelectElement | null;
+    const daysEl = document.getElementById(
+      "quick-repeat-days"
+    ) as HTMLInputElement | null;
+    if (daysEl && daysEl.value.trim()) {
+      state.quickRepeatDays = clampIntervalDays(
+        daysEl.value,
+        state.quickRepeatDays || 2
+      );
+    }
+    const val = repSel?.value ?? "";
+    if (!val) return null;
+    if (val === "every") {
+      return makeEveryNDaysRule(state.quickRepeatDays || 2);
+    }
+    return val as RepeatRule;
+  };
+
+  document
+    .getElementById("quick-repeat-select")
+    ?.addEventListener("change", () => {
+      const custom = document.getElementById(
+        "quick-rem-custom"
+      ) as HTMLInputElement | null;
+      if (custom?.value) {
+        state.quickReminderAt = fromLocalDatetimeInput(custom.value);
+      }
+      state.quickRepeatRule = readQuickRepeatFromDom();
+      render();
+    });
+
+  document
+    .getElementById("quick-repeat-days")
+    ?.addEventListener("input", () => {
+      state.quickRepeatRule = readQuickRepeatFromDom();
+    });
+
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-quick-interval]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const n = clampIntervalDays(btn.dataset.quickInterval || 2, 2);
+        state.quickRepeatDays = n;
+        state.quickRepeatRule = makeEveryNDaysRule(n);
+        render();
+      });
+    });
+
   document
     .querySelectorAll<HTMLButtonElement>("[data-quick-preset]")
     .forEach((btn) => {
@@ -3378,10 +3634,7 @@ function bindEvents() {
           | "1h"
           | "today18"
           | "tomorrow9";
-        const repSel = document.getElementById(
-          "quick-repeat-select"
-        ) as HTMLSelectElement | null;
-        state.quickRepeatRule = ((repSel?.value || null) as RepeatRule) ?? null;
+        state.quickRepeatRule = readQuickRepeatFromDom();
         state.quickReminderAt = presetReminderIso(preset);
         state.showQuickReminderPopover = false;
         render();
@@ -3400,11 +3653,8 @@ function bindEvents() {
     const custom = document.getElementById(
       "quick-rem-custom"
     ) as HTMLInputElement | null;
-    const repSel = document.getElementById(
-      "quick-repeat-select"
-    ) as HTMLSelectElement | null;
     state.quickReminderAt = fromLocalDatetimeInput(custom?.value ?? "");
-    state.quickRepeatRule = ((repSel?.value || null) as RepeatRule) ?? null;
+    state.quickRepeatRule = readQuickRepeatFromDom();
     state.showQuickReminderPopover = false;
     render();
     focusQuickInput();
@@ -3671,6 +3921,22 @@ function bindEvents() {
         if (!row.enabled) parts.push("已停用");
         subEl.textContent = parts.join(" · ") || "点击设置用量与提醒时间";
       }
+      const previewEl = document.getElementById("med-mgr-schedule-preview");
+      if (previewEl && medRuleNeedsAnchor(row.repeatRule)) {
+        previewEl.textContent = `🗓 ${formatMedSchedulePreview(
+          row.repeatRule,
+          row.startDate || toDateKey(new Date()),
+          3
+        )}`;
+      }
+      document
+        .querySelectorAll<HTMLButtonElement>("[data-mgr-interval]")
+        .forEach((chip) => {
+          chip.classList.toggle(
+            "active",
+            Number(chip.dataset.mgrInterval) === row.intervalDays
+          );
+        });
     };
 
     ["med-mgr-name", "med-mgr-qty", "med-mgr-unit", "med-mgr-note"].forEach(
@@ -3680,7 +3946,47 @@ function bindEvents() {
     );
     document
       .getElementById("med-mgr-repeat")
-      ?.addEventListener("change", syncRowPreview);
+      ?.addEventListener("change", () => {
+        captureExpandedMedRowFromDom();
+        render();
+      });
+    document
+      .getElementById("med-mgr-interval")
+      ?.addEventListener("input", syncRowPreview);
+    document
+      .getElementById("med-mgr-start-date")
+      ?.addEventListener("change", () => {
+        captureExpandedMedRowFromDom();
+        render();
+      });
+    document
+      .querySelectorAll<HTMLButtonElement>("[data-mgr-interval]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          captureExpandedMedRowFromDom();
+          const mgr = state.medManager;
+          if (!mgr || !mgr.expandedKey) return;
+          const row = mgr.rows.find((r) => r.tempKey === mgr.expandedKey);
+          if (!row) return;
+          const n = clampIntervalDays(btn.dataset.mgrInterval || 2, 2);
+          row.intervalDays = n;
+          row.repeatRule = makeEveryNDaysRule(n);
+          render();
+        });
+      });
+    document
+      .querySelectorAll<HTMLButtonElement>("[data-mgr-start]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          captureExpandedMedRowFromDom();
+          const mgr = state.medManager;
+          if (!mgr || !mgr.expandedKey || !btn.dataset.mgrStart) return;
+          const row = mgr.rows.find((r) => r.tempKey === mgr.expandedKey);
+          if (!row) return;
+          row.startDate = btn.dataset.mgrStart;
+          render();
+        });
+      });
     document
       .getElementById("med-mgr-enabled")
       ?.addEventListener("change", syncRowPreview);
@@ -3724,6 +4030,8 @@ function bindEvents() {
             note: src.note,
             dailyTimes: [...src.dailyTimes],
             repeatRule: src.repeatRule,
+            intervalDays: src.intervalDays,
+            startDate: src.startDate,
             enabled: src.enabled,
           };
           state.medManager.rows.splice(idx + 1, 0, cloned);
@@ -3877,6 +4185,9 @@ function bindEvents() {
             new Set(r.dailyTimes.map((s) => s.trim()).filter(Boolean))
           ).sort(),
           repeatRule: r.repeatRule,
+          startDate: medRuleNeedsAnchor(r.repeatRule)
+            ? r.startDate || toDateKey(new Date())
+            : null,
           enabled: r.enabled,
         }));
 
@@ -3884,7 +4195,8 @@ function bindEvents() {
           const next = await api.saveMedicationsBatch(payload);
           setMedsAndSyncAlarms(next, false);
           state.medManager = null;
-          state.medCardCollapsed = false;
+          const hasTodayDoses = buildMedTimeGroups(toDateKey(new Date())).length > 0;
+          state.medCardCollapsed = next.length > 0 && !hasTodayDoses;
           state.viewMode = "list";
           state.selectedTag = "__all__";
           state.searchQuery = "";
@@ -4361,6 +4673,32 @@ function bindEvents() {
                 : "";
             if (remInput) remInput.value = nextVal;
             if (state.editDraft) state.editDraft.remLocal = nextVal;
+            render();
+          });
+        });
+
+      document
+        .getElementById("edit-repeat")
+        ?.addEventListener("change", () => {
+          captureEditDraftFromDom();
+          render();
+        });
+
+      document
+        .getElementById("edit-repeat-days")
+        ?.addEventListener("input", () => {
+          captureEditDraftFromDom();
+        });
+
+      document
+        .querySelectorAll<HTMLButtonElement>("[data-edit-interval]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            captureEditDraftFromDom();
+            if (!state.editDraft) return;
+            const n = clampIntervalDays(btn.dataset.editInterval || 2, 2);
+            state.editDraft.repeatDays = n;
+            state.editDraft.repeatRule = makeEveryNDaysRule(n);
             render();
           });
         });
@@ -5094,9 +5432,12 @@ async function bootstrap() {
     state.medications = medications;
     state.trash = trash;
 
-    // Auto-collapse med card on boot if all today's doses are already completed
+    // Auto-collapse med card on boot if no doses today or all today's doses are already completed
     const todayGroups = buildMedTimeGroups(toDateKey(new Date()));
-    if (todayGroups.length > 0 && todayGroups.every((g) => g.allDone)) {
+    if (
+      medications.length > 0 &&
+      (todayGroups.length === 0 || todayGroups.every((g) => g.allDone))
+    ) {
       state.medCardCollapsed = true;
     }
 

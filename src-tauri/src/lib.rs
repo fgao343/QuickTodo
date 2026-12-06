@@ -10,11 +10,11 @@ mod storage;
 mod webdav;
 
 use crate::models::{
-    now_local_hhmm, parse_utc, today_local_date_key, AppSettings, MedicationPlan, TodoItem,
-    TodoStoreData,
+    med_occurs_on_date, now_local_hhmm, parse_utc, today_local_date_key, AppSettings,
+    MedicationPlan, TodoItem, TodoStoreData,
 };
 use crate::storage::Storage;
-use chrono::{Datelike, Local, Utc};
+use chrono::{Local, Utc};
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
@@ -33,17 +33,7 @@ pub struct AppState {
 }
 
 fn med_matches_today(med: &MedicationPlan) -> bool {
-    let today = Local::now().date_naive();
-    match med.repeat_rule.as_str() {
-        "weekdays" => !matches!(today.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun),
-        "weekly" => parse_utc(&med.created_at)
-            .map(|u| u.with_timezone(&Local).weekday() == today.weekday())
-            .unwrap_or(true),
-        "monthly" => parse_utc(&med.created_at)
-            .map(|u| u.with_timezone(&Local).day() == today.day())
-            .unwrap_or(true),
-        _ => true,
-    }
+    med_occurs_on_date(med, Local::now().date_naive())
 }
 
 fn spawn_reminder_watcher(app: AppHandle) {

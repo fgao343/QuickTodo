@@ -1,5 +1,6 @@
-export type RepeatRule = "daily" | "weekdays" | "weekly" | "monthly" | null;
-export type MedRepeatRule = "daily" | "weekdays" | "weekly" | "monthly";
+export type EveryNDaysRule = `every:${number}`;
+export type RepeatRule = "daily" | "weekdays" | "weekly" | "monthly" | EveryNDaysRule | null;
+export type MedRepeatRule = "daily" | "weekdays" | "weekly" | "monthly" | EveryNDaysRule;
 
 export interface TodoItem {
   id: string;
@@ -25,6 +26,7 @@ export interface MedicationPlan {
   note?: string;
   dailyTimes: string[];
   repeatRule: MedRepeatRule;
+  startDate?: string | null;
   enabled: boolean;
   checkins?: Record<string, Record<string, string>>;
   createdAt: string;
@@ -38,6 +40,7 @@ export interface SaveMedicationInput {
   note: string;
   dailyTimes: string[];
   repeatRule: MedRepeatRule;
+  startDate?: string | null;
   enabled: boolean;
 }
 

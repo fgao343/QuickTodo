@@ -1,6 +1,6 @@
 use crate::models::{
-    normalize_daily_times, normalize_med_repeat_rule, now_utc_iso, parse_utc, prune_old_checkins,
-    MedicationPlan, TodoItem, TodoStoreData,
+    normalize_daily_times, normalize_med_repeat_rule, normalize_start_date, now_utc_iso, parse_utc,
+    prune_old_checkins, MedicationPlan, TodoItem, TodoStoreData,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -46,6 +46,7 @@ pub fn strip_deleted(store: &mut TodoStoreData) -> bool {
                     note: item.note,
                     daily_times: times,
                     repeat_rule: normalize_med_repeat_rule(item.repeat_rule),
+                    start_date: None,
                     enabled: !item.is_completed,
                     checkins,
                     created_at: item.created_at,
@@ -63,6 +64,16 @@ pub fn strip_deleted(store: &mut TodoStoreData) -> bool {
         let norm = normalize_daily_times(med.daily_times.clone());
         if norm != med.daily_times {
             med.daily_times = norm;
+            changed = true;
+        }
+        let norm_rule = normalize_med_repeat_rule(Some(med.repeat_rule.clone()));
+        if norm_rule != med.repeat_rule {
+            med.repeat_rule = norm_rule;
+            changed = true;
+        }
+        let norm_start = normalize_start_date(med.start_date.clone());
+        if norm_start != med.start_date {
+            med.start_date = norm_start;
             changed = true;
         }
         if prune_old_checkins(&mut med.checkins) {
@@ -191,6 +202,7 @@ fn med_modified_since_base(current: &MedicationPlan, base: &MedicationPlan) -> b
         || current.note != base.note
         || current.daily_times != base.daily_times
         || current.repeat_rule != base.repeat_rule
+        || current.start_date != base.start_date
         || current.enabled != base.enabled
         || current.checkins != base.checkins
 }
@@ -355,6 +367,7 @@ mod tests {
             note: String::new(),
             daily_times: times.into_iter().map(String::from).collect(),
             repeat_rule: "daily".to_string(),
+            start_date: None,
             enabled: true,
             checkins: BTreeMap::new(),
             created_at: "2026-11-25T01:00:00Z".to_string(),
@@ -445,5 +458,31 @@ mod tests {
         let day = m1.checkins.get("2026-11-25").unwrap();
         assert_eq!(day.get("08:30").map(String::as_str), Some("08:32"));
         assert_eq!(day.get("12:30").map(String::as_str), Some("12:35"));
+    }
+
+    #[test]
+    fn three_way_merge_tracks_every_n_days_and_start_date_updates() {
+        let base_med = make_med("m2", "隔天药", vec!["08:30"], "2026-12-06T01:00:00Z");
+
+        let mut local_med = base_med.clone();
+        local_med.repeat_rule = "every:2".to_string();
+        local_med.start_date = Some("2026-12-06".to_string());
+        local_med.updated_at = "2026-12-06T02:00:00Z".to_string();
+
+        let base = TodoStoreData {
+            medications: vec![base_med],
+            ..Default::default()
+        };
+        let local = TodoStoreData {
+            medications: vec![local_med],
+            ..Default::default()
+        };
+        // Remote deleted it, but local modified repeat_rule/start_date => edit wins over delete
+        let remote = TodoStoreData::default();
+
+        let merged = three_way_merge(Some(&base), &local, &remote);
+        assert_eq!(merged.medications.len(), 1);
+        assert_eq!(merged.medications[0].repeat_rule, "every:2");
+        assert_eq!(merged.medications[0].start_date.as_deref(), Some("2026-12-06"));
     }
 }

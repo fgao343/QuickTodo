@@ -307,7 +307,40 @@ export function renderMarkdownHtml(raw: string): string {
   return blocks.join("");
 }
 
+export function parseEveryNDays(rule: string | null | undefined): number | null {
+  if (!rule) return null;
+  const m = rule.trim().toLowerCase().match(/^every:(\d+)$/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isInteger(n) || n < 2 || n > 365) return null;
+  return n;
+}
+
+export function makeEveryNDaysRule(days: number): "daily" | `every:${number}` {
+  const n = Math.floor(Number(days));
+  if (!Number.isFinite(n) || n <= 1) return "daily";
+  return `every:${Math.min(365, n)}`;
+}
+
+export function dateKeyDiffDays(a: string, b: string): number {
+  const [ay, am, ad] = a.split("-").map(Number);
+  const [by, bm, bd] = b.split("-").map(Number);
+  const aUtc = Date.UTC(ay, am - 1, ad);
+  const bUtc = Date.UTC(by, bm - 1, bd);
+  return Math.round((aUtc - bUtc) / 86_400_000);
+}
+
+export function shiftDateKey(dateKey: string, offsetDays: number): string {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const dt = new Date(y, m - 1, d + offsetDays);
+  return toDateKey(dt);
+}
+
 export function repeatRuleText(rule: string | null | undefined): string {
+  const everyN = parseEveryNDays(rule);
+  if (everyN !== null) {
+    return `每 ${everyN} 天`;
+  }
   switch (rule) {
     case "daily":
       return "每天";
@@ -320,6 +353,58 @@ export function repeatRuleText(rule: string | null | undefined): string {
     default:
       return "";
   }
+}
+
+export function formatMedSchedulePreview(
+  rule: string,
+  startDateKey: string,
+  count = 3
+): string {
+  const todayKey = toDateKey(new Date());
+  const anchorKey = /^\d{4}-\d{2}-\d{2}$/.test(startDateKey)
+    ? startDateKey
+    : todayKey;
+  const [ay, am, ad] = anchorKey.split("-").map(Number);
+  const anchorDate = new Date(ay, am - 1, ad);
+  const weekNames = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+  const everyN = parseEveryNDays(rule);
+  const startFloor = anchorKey > todayKey ? anchorKey : todayKey;
+  const upcoming: string[] = [];
+
+  for (let offset = 0; offset < 400 && upcoming.length < count; offset++) {
+    const candKey = shiftDateKey(startFloor, offset);
+    const [cy, cm, cd] = candKey.split("-").map(Number);
+    const candDate = new Date(cy, cm - 1, cd);
+    let hit = false;
+    if (everyN !== null) {
+      const diff = dateKeyDiffDays(candKey, anchorKey);
+      hit = diff >= 0 && diff % everyN === 0;
+    } else if (rule === "weekly") {
+      hit = candDate.getDay() === anchorDate.getDay();
+    } else if (rule === "monthly") {
+      const lastDay = new Date(cy, cm, 0).getDate();
+      hit = cd === Math.min(ad, lastDay);
+    } else {
+      hit = true;
+    }
+    if (hit) {
+      const rel = dateKeyDiffDays(candKey, todayKey);
+      const tag =
+        rel === 0 ? "(今天)" : rel === 1 ? "(明天)" : rel === 2 ? "(后天)" : "";
+      upcoming.push(`${pad2(cm)}-${pad2(cd)}${tag}`);
+    }
+  }
+
+  let prefix = "";
+  if (everyN !== null) {
+    prefix = `每 ${everyN} 天一次（休 ${everyN - 1} 天）`;
+  } else if (rule === "weekly") {
+    prefix = `每${weekNames[anchorDate.getDay()]}`;
+  } else if (rule === "monthly") {
+    prefix = `每月 ${ad} 日`;
+  }
+  return upcoming.length > 0 ? `${prefix}：${upcoming.join(" → ")}` : prefix;
 }
 
 export function toDateKey(d: Date): string {
@@ -335,6 +420,7 @@ export function todoOccursOnDate(
   const start = new Date(reminderAt);
   if (Number.isNaN(start.getTime())) return false;
 
+  const startKey = toDateKey(start);
   const [y, m, d] = dateKey.split("-").map(Number);
   const targetStart = new Date(y, m - 1, d, 0, 0, 0, 0);
   const startDay = new Date(
@@ -348,22 +434,16 @@ export function todoOccursOnDate(
   );
 
   if (!repeatRule) {
-    return targetStart.getTime() === startDay.getTime();
+    return dateKey === startKey;
   }
 
-  // Project repeating reminders from their start date forward (and today if overdue)
-  const today = new Date();
-  const todayStart = new Date(
-    today.getFullYear(),
-    today.getMonth(),
-    today.getDate(),
-    0,
-    0,
-    0,
-    0
-  );
-  const earliest = startDay.getTime() < todayStart.getTime() ? startDay : startDay;
-  if (targetStart.getTime() < earliest.getTime()) return false;
+  if (dateKey < startKey) return false;
+
+  const everyN = parseEveryNDays(repeatRule);
+  if (everyN !== null) {
+    const diff = dateKeyDiffDays(dateKey, startKey);
+    return diff >= 0 && diff % everyN === 0;
+  }
 
   if (repeatRule === "daily") return true;
   if (repeatRule === "weekdays") {

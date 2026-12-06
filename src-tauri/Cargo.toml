@@ -1,6 +1,6 @@
 [package]
 name = "quicktodo"
-version = "1.8.1"
+version = "1.8.2"
 description = "QuickTodo - Modern cross-platform quick-capture Todo app with WebDAV sync"
 authors = ["QuickTodo"]
 edition = "2021"

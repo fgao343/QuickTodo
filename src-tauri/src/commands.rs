@@ -1,9 +1,9 @@
 use crate::models::{
     extract_tags, new_short_id, next_repeat_reminder_utc, normalize_daily_times,
-    normalize_med_repeat_rule, normalize_repeat_rule, now_local_hhmm, now_utc_iso,
-    prune_old_checkins, AddTodoInput, AppSettings, MedicationPlan, PendingCheckinInput,
-    PlatformInfo, SaveMedicationInput, SyncResult, TodoItem, TrashItem, UpdateTodoInput,
-    WebDavConfig,
+    normalize_med_repeat_rule, normalize_repeat_rule, normalize_start_date, now_local_hhmm,
+    now_utc_iso, prune_old_checkins, AddTodoInput, AppSettings, MedicationPlan,
+    PendingCheckinInput, PlatformInfo, SaveMedicationInput, SyncResult, TodoItem, TrashItem,
+    UpdateTodoInput, WebDavConfig,
 };
 use crate::webdav;
 use crate::AppState;
@@ -244,6 +244,11 @@ pub fn save_medication(
     let dosage = input.dosage.trim().to_string();
     let note = input.note.trim().to_string();
     let repeat_rule = normalize_med_repeat_rule(input.repeat_rule);
+    let start_date = if matches!(repeat_rule.as_str(), "daily" | "weekdays") {
+        None
+    } else {
+        normalize_start_date(input.start_date)
+    };
 
     if let Some(ref target_id) = input.id.filter(|s| !s.trim().is_empty()) {
         if let Some(existing) = guard.medications.iter_mut().find(|m| m.id == *target_id) {
@@ -252,6 +257,7 @@ pub fn save_medication(
             existing.note = note;
             existing.daily_times = daily_times;
             existing.repeat_rule = repeat_rule;
+            existing.start_date = start_date;
             existing.enabled = input.enabled;
             existing.updated_at = now;
             state.storage.save_store(&mut guard)?;
@@ -266,6 +272,7 @@ pub fn save_medication(
         note,
         daily_times,
         repeat_rule,
+        start_date,
         enabled: input.enabled,
         checkins: BTreeMap::new(),
         created_at: now.clone(),
@@ -298,6 +305,11 @@ pub fn save_medications_batch(
         let dosage = input.dosage.trim().to_string();
         let note = input.note.trim().to_string();
         let repeat_rule = normalize_med_repeat_rule(input.repeat_rule);
+        let start_date = if matches!(repeat_rule.as_str(), "daily" | "weekdays") {
+            None
+        } else {
+            normalize_start_date(input.start_date)
+        };
 
         let existing = input
             .id
@@ -311,6 +323,7 @@ pub fn save_medications_batch(
                 || prev.note != note
                 || prev.daily_times != daily_times
                 || prev.repeat_rule != repeat_rule
+                || prev.start_date != start_date
                 || prev.enabled != input.enabled;
             next_meds.push(MedicationPlan {
                 id: prev.id.clone(),
@@ -319,6 +332,7 @@ pub fn save_medications_batch(
                 note,
                 daily_times,
                 repeat_rule,
+                start_date,
                 enabled: input.enabled,
                 checkins: prev.checkins.clone(),
                 created_at: prev.created_at.clone(),
@@ -336,6 +350,7 @@ pub fn save_medications_batch(
                 note,
                 daily_times,
                 repeat_rule,
+                start_date,
                 enabled: input.enabled,
                 checkins: BTreeMap::new(),
                 created_at: now.clone(),

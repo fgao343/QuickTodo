@@ -47,8 +47,11 @@ object ReminderAlarmHelper {
   const val CHANNEL_ID = "quicktodo_alarm_reminders_v4"
   private const val PREFS_NAME = "quicktodo_native_alarms"
   private const val KEY_ALARMS_JSON = "alarms_json"
+  private const val KEY_MED_PLANS_JSON = "med_plans_json"
+  private const val KEY_MED_PLANS_DATE = "med_plans_date"
   private const val KEY_PENDING_CHECKINS = "pending_checkins_json"
   private const val KEY_REMINDER_SOUND = "reminder_sound_id"
+  private const val REPEAT_RULE_MED_SLOT = "med_slot"
 
   const val EXTRA_NOTIF_ID = "qt_notif_id"
   const val EXTRA_TODO_ID = "qt_todo_id"
@@ -714,27 +717,260 @@ object ReminderAlarmHelper {
     }
   }
 
+  private fun parseEveryNDays(rule: String): Int? {
+    val clean = rule.trim().lowercase(Locale.US)
+    if (!clean.startsWith("every:")) return null
+    val n = clean.removePrefix("every:").trim().toIntOrNull() ?: return null
+    return if (n in 2..365) n else null
+  }
+
+  private fun civilToEpochDay(year: Int, month: Int, day: Int): Long {
+    val y = if (month <= 2) year - 1 else year
+    val era = (if (y >= 0) y else y - 399) / 400
+    val yoe = y - era * 400
+    val doy = (153 * (month + (if (month > 2) -3 else 9)) + 2) / 5 + day - 1
+    val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097L + doe - 719468L
+  }
+
+  private fun parseDateKeyParts(dateKey: String): Triple<Int, Int, Int>? {
+    val parts = dateKey.trim().split("-")
+    if (parts.size != 3) return null
+    val y = parts[0].toIntOrNull() ?: return null
+    val m = parts[1].toIntOrNull() ?: return null
+    val d = parts[2].toIntOrNull() ?: return null
+    if (m !in 1..12 || d !in 1..31) return null
+    return Triple(y, m, d)
+  }
+
+  private fun calendarToDateKey(cal: Calendar): String {
+    val y = cal.get(Calendar.YEAR)
+    val m = cal.get(Calendar.MONTH) + 1
+    val d = cal.get(Calendar.DAY_OF_MONTH)
+    return String.format(Locale.US, "%04d-%02d-%02d", y, m, d)
+  }
+
+  private fun dateKeyToCalendar(dateKey: String): Calendar? {
+    val (y, m, d) = parseDateKeyParts(dateKey) ?: return null
+    return Calendar.getInstance().apply {
+      set(Calendar.YEAR, y)
+      set(Calendar.MONTH, m - 1)
+      set(Calendar.DAY_OF_MONTH, d)
+      set(Calendar.HOUR_OF_DAY, 0)
+      set(Calendar.MINUTE, 0)
+      set(Calendar.SECOND, 0)
+      set(Calendar.MILLISECOND, 0)
+    }
+  }
+
+  private data class MedPlanRecord(
+    val id: String,
+    val name: String,
+    val dosage: String,
+    val note: String,
+    val repeatRule: String,
+    val startDate: String,
+    val createdDate: String,
+    val dailyTimes: List<String>,
+    val checkedTodaySlots: Set<String>
+  )
+
+  private fun parseMedPlansArray(arr: JSONArray): List<MedPlanRecord> {
+    val out = ArrayList<MedPlanRecord>()
+    for (i in 0 until arr.length()) {
+      val obj = arr.optJSONObject(i) ?: continue
+      val id = obj.optString("id", "").trim()
+      val name = obj.optString("name", "").trim()
+      if (id.isEmpty() || name.isEmpty()) continue
+      val times = ArrayList<String>()
+      val timesArr = obj.optJSONArray("dailyTimes")
+      if (timesArr != null) {
+        for (j in 0 until timesArr.length()) {
+          val s = timesArr.optString(j, "").trim()
+          if (s.isNotEmpty()) times.add(s)
+        }
+      }
+      if (times.isEmpty()) continue
+      val checked = HashSet<String>()
+      val checkedArr = obj.optJSONArray("checkedTodaySlots")
+      if (checkedArr != null) {
+        for (j in 0 until checkedArr.length()) {
+          val s = checkedArr.optString(j, "").trim()
+          if (s.isNotEmpty()) checked.add(s)
+        }
+      }
+      out.add(
+        MedPlanRecord(
+          id = id,
+          name = name,
+          dosage = obj.optString("dosage", "").trim(),
+          note = obj.optString("note", "").trim(),
+          repeatRule = obj.optString("repeatRule", "daily").trim().ifEmpty { "daily" },
+          startDate = obj.optString("startDate", "").trim(),
+          createdDate = obj.optString("createdDate", "").trim(),
+          dailyTimes = times,
+          checkedTodaySlots = checked
+        )
+      )
+    }
+    return out
+  }
+
+  private fun medPlanOccursOnCal(plan: MedPlanRecord, targetCal: Calendar): Boolean {
+    val ty = targetCal.get(Calendar.YEAR)
+    val tm = targetCal.get(Calendar.MONTH) + 1
+    val td = targetCal.get(Calendar.DAY_OF_MONTH)
+    val targetEpoch = civilToEpochDay(ty, tm, td)
+
+    val createdParts = parseDateKeyParts(plan.createdDate)
+    val startParts = parseDateKeyParts(plan.startDate)
+    val createdEpoch = createdParts?.let { civilToEpochDay(it.first, it.second, it.third) }
+    val startEpoch = startParts?.let { civilToEpochDay(it.first, it.second, it.third) }
+    val anchorParts = startParts ?: createdParts
+    val anchorEpoch = startEpoch ?: createdEpoch
+
+    val floorEpoch = when {
+      createdEpoch != null && startEpoch != null -> maxOf(createdEpoch, startEpoch)
+      createdEpoch != null -> createdEpoch
+      startEpoch != null -> startEpoch
+      else -> null
+    }
+    if (floorEpoch != null && targetEpoch < floorEpoch) {
+      return false
+    }
+
+    val rule = plan.repeatRule.lowercase(Locale.US)
+    val everyN = parseEveryNDays(rule)
+    if (everyN != null) {
+      if (anchorEpoch == null) return true
+      val diff = targetEpoch - anchorEpoch
+      return diff >= 0L && diff % everyN.toLong() == 0L
+    }
+
+    return when (rule) {
+      "daily" -> true
+      "weekdays" -> {
+        val dow = targetCal.get(Calendar.DAY_OF_WEEK)
+        dow != Calendar.SATURDAY && dow != Calendar.SUNDAY
+      }
+      "weekly" -> {
+        val anchorCal = if (plan.startDate.isNotEmpty()) {
+          dateKeyToCalendar(plan.startDate)
+        } else if (plan.createdDate.isNotEmpty()) {
+          dateKeyToCalendar(plan.createdDate)
+        } else {
+          null
+        }
+        anchorCal == null || targetCal.get(Calendar.DAY_OF_WEEK) == anchorCal.get(Calendar.DAY_OF_WEEK)
+      }
+      "monthly" -> {
+        if (anchorParts == null) {
+          true
+        } else {
+          val maxDay = targetCal.getActualMaximum(Calendar.DAY_OF_MONTH)
+          td == minOf(anchorParts.third, maxDay)
+        }
+      }
+      else -> true
+    }
+  }
+
+  private data class MergedMedSlotAlarm(
+    val notifId: Int,
+    val todoIdCsv: String,
+    val title: String,
+    val body: String,
+    val slot: String,
+    val triggerAtMs: Long
+  )
+
+  private fun computeNextMergedMedSlotAlarm(
+    plans: List<MedPlanRecord>,
+    slotHHMM: String,
+    nowMs: Long,
+    todayDateKey: String,
+    skipDateKey: String?,
+    respectCheckedToday: Boolean
+  ): MergedMedSlotAlarm? {
+    val parts = slotHHMM.split(":")
+    if (parts.size != 2) return null
+    val hh = parts[0].toIntOrNull() ?: return null
+    val mm = parts[1].toIntOrNull() ?: return null
+
+    val baseCal = Calendar.getInstance().apply { timeInMillis = nowMs }
+    val slotPlans = plans.filter { it.dailyTimes.contains(slotHHMM) }
+    if (slotPlans.isEmpty()) return null
+
+    for (dayOffset in 0 until 400) {
+      val cand = (baseCal.clone() as Calendar).apply {
+        add(Calendar.DAY_OF_YEAR, dayOffset)
+        set(Calendar.HOUR_OF_DAY, hh)
+        set(Calendar.MINUTE, mm)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+      }
+      if (cand.timeInMillis <= nowMs + 1000L) continue
+      val candKey = calendarToDateKey(cand)
+      if (skipDateKey != null && candKey == skipDateKey) continue
+
+      val matched = slotPlans.filter { plan ->
+        if (!medPlanOccursOnCal(plan, cand)) return@filter false
+        if (respectCheckedToday && candKey == todayDateKey && plan.checkedTodaySlots.contains(slotHHMM)) {
+          return@filter false
+        }
+        true
+      }
+      if (matched.isEmpty()) continue
+
+      val title = if (matched.size > 1) {
+        "💊 $slotHHMM 该吃药啦（共 ${matched.size} 种）"
+      } else {
+        "💊 $slotHHMM 该吃药啦"
+      }
+      val body = matched.joinToString("\n") { m ->
+        val sb = StringBuilder("• ${m.name}")
+        if (m.dosage.isNotEmpty()) sb.append(" · ${m.dosage}")
+        if (m.note.isNotEmpty()) sb.append("（${m.note}）")
+        sb.toString()
+      }
+      return MergedMedSlotAlarm(
+        notifId = stableId("med_slot#$slotHHMM"),
+        todoIdCsv = matched.joinToString(",") { it.id },
+        title = title,
+        body = body,
+        slot = slotHHMM,
+        triggerAtMs = cand.timeInMillis
+      )
+    }
+    return null
+  }
+
   fun computeNextRepeatMs(baseMs: Long, repeatRule: String): Long? {
     if (repeatRule.isEmpty()) return null
     val now = System.currentTimeMillis()
     val cal = Calendar.getInstance().apply {
       timeInMillis = if (baseMs > 0L) baseMs else now
     }
+    val everyN = parseEveryNDays(repeatRule)
     for (step in 0 until 400) {
-      when (repeatRule) {
-        "daily" -> cal.add(Calendar.DAY_OF_YEAR, 1)
-        "weekdays" -> {
-          cal.add(Calendar.DAY_OF_YEAR, 1)
-          while (
-            cal.get(Calendar.DAY_OF_WEEK) == Calendar.SATURDAY ||
-            cal.get(Calendar.DAY_OF_WEEK) == Calendar.SUNDAY
-          ) {
+      if (everyN != null) {
+        cal.add(Calendar.DAY_OF_YEAR, everyN)
+      } else {
+        when (repeatRule) {
+          "daily" -> cal.add(Calendar.DAY_OF_YEAR, 1)
+          "weekdays" -> {
             cal.add(Calendar.DAY_OF_YEAR, 1)
+            while (
+              cal.get(Calendar.DAY_OF_WEEK) == Calendar.SATURDAY ||
+              cal.get(Calendar.DAY_OF_WEEK) == Calendar.SUNDAY
+            ) {
+              cal.add(Calendar.DAY_OF_YEAR, 1)
+            }
           }
+          "weekly" -> cal.add(Calendar.DAY_OF_YEAR, 7)
+          "monthly" -> cal.add(Calendar.MONTH, 1)
+          else -> return null
         }
-        "weekly" -> cal.add(Calendar.DAY_OF_YEAR, 7)
-        "monthly" -> cal.add(Calendar.MONTH, 1)
-        else -> return null
       }
       if (cal.timeInMillis > now + 1000L) {
         return cal.timeInMillis
@@ -761,8 +997,16 @@ object ReminderAlarmHelper {
     } else {
       null
     }
+    val anchorEpoch = anchorCal?.let {
+      civilToEpochDay(
+        it.get(Calendar.YEAR),
+        it.get(Calendar.MONTH) + 1,
+        it.get(Calendar.DAY_OF_MONTH)
+      )
+    }
 
     val rule = if (repeatRule.isEmpty()) "daily" else repeatRule
+    val everyN = parseEveryNDays(rule)
     val startOffset = if (skipToday) 1 else 0
 
     for (dayOffset in startOffset until 400) {
@@ -775,15 +1019,32 @@ object ReminderAlarmHelper {
       }
       if (cand.timeInMillis <= now + 1000L) continue
 
-      val matches = when (rule) {
-        "daily" -> true
-        "weekdays" -> {
-          val dow = cand.get(Calendar.DAY_OF_WEEK)
-          dow != Calendar.SATURDAY && dow != Calendar.SUNDAY
+      val matches = if (everyN != null) {
+        if (anchorEpoch == null) {
+          true
+        } else {
+          val candEpoch = civilToEpochDay(
+            cand.get(Calendar.YEAR),
+            cand.get(Calendar.MONTH) + 1,
+            cand.get(Calendar.DAY_OF_MONTH)
+          )
+          val diff = candEpoch - anchorEpoch
+          diff >= 0L && diff % everyN.toLong() == 0L
         }
-        "weekly" -> anchorCal == null || cand.get(Calendar.DAY_OF_WEEK) == anchorCal.get(Calendar.DAY_OF_WEEK)
-        "monthly" -> anchorCal == null || cand.get(Calendar.DAY_OF_MONTH) == anchorCal.get(Calendar.DAY_OF_MONTH)
-        else -> true
+      } else {
+        when (rule) {
+          "daily" -> true
+          "weekdays" -> {
+            val dow = cand.get(Calendar.DAY_OF_WEEK)
+            dow != Calendar.SATURDAY && dow != Calendar.SUNDAY
+          }
+          "weekly" -> anchorCal == null || cand.get(Calendar.DAY_OF_WEEK) == anchorCal.get(Calendar.DAY_OF_WEEK)
+          "monthly" -> anchorCal == null || cand.get(Calendar.DAY_OF_MONTH) == minOf(
+            anchorCal.get(Calendar.DAY_OF_MONTH),
+            cand.getActualMaximum(Calendar.DAY_OF_MONTH)
+          )
+          else -> true
+        }
       }
       if (matches) return cand.timeInMillis
     }
@@ -810,7 +1071,10 @@ object ReminderAlarmHelper {
     }
 
     val now = System.currentTimeMillis()
+    val todayCal = Calendar.getInstance().apply { timeInMillis = now }
+    val todayKey = calendarToDateKey(todayCal)
     val saved = JSONArray()
+    val savedMedPlans = JSONArray()
     val stillPendingNotifIds = HashSet<Int>()
     var count = 0
 
@@ -818,6 +1082,11 @@ object ReminderAlarmHelper {
       val arr = JSONArray(itemsJson)
       for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
+        if (obj.optString("kind", "") == "med_plan") {
+          savedMedPlans.put(obj)
+          continue
+        }
+
         val id = obj.optString("id", "")
         val todoIdCsv = obj.optString("todoIdCsv", "").trim()
         val checkinTargetId = if (todoIdCsv.isNotEmpty()) todoIdCsv else id
@@ -848,7 +1117,6 @@ object ReminderAlarmHelper {
             val notifId = stableId("$id#$slot")
             val isCheckedToday = checkedToday.contains(slot)
             if (isCheckedToday) {
-              // Dose checked off today: clear any lingering notification & snooze alarm for this slot
               dismissNotificationAndSnooze(context, notifId)
               dismissActiveNotificationsBySlot(context, slot)
             } else {
@@ -901,7 +1169,6 @@ object ReminderAlarmHelper {
           var triggerAtMs = anchorMs
           if (triggerAtMs <= 0L) continue
           if (triggerAtMs > now + 30_000L) {
-            // Reminder is in the future (e.g. snoozed or repeating todo checked off): clear any old alert
             dismissNotificationAndSnooze(context, notifId)
             dismissActiveNotificationsByTodoId(context, id)
           } else {
@@ -943,6 +1210,61 @@ object ReminderAlarmHelper {
           count++
         }
       }
+
+      // Schedule cross-rule merged medication slot alarms
+      val medPlans = parseMedPlansArray(savedMedPlans)
+      val distinctSlots = LinkedHashSet<String>()
+      for (plan in medPlans) {
+        distinctSlots.addAll(plan.dailyTimes)
+      }
+      for (slot in distinctSlots) {
+        val notifId = stableId("med_slot#$slot")
+        val dueToday = medPlans.filter { it.dailyTimes.contains(slot) && medPlanOccursOnCal(it, todayCal) }
+        val uncheckedToday = dueToday.filter { !it.checkedTodaySlots.contains(slot) }
+        val allDueCheckedToday = dueToday.isNotEmpty() && uncheckedToday.isEmpty()
+
+        if (allDueCheckedToday) {
+          dismissNotificationAndSnooze(context, notifId)
+          dismissActiveNotificationsBySlot(context, slot)
+        } else if (uncheckedToday.isNotEmpty()) {
+          stillPendingNotifIds.add(notifId)
+        }
+
+        val merged = computeNextMergedMedSlotAlarm(
+          plans = medPlans,
+          slotHHMM = slot,
+          nowMs = now,
+          todayDateKey = todayKey,
+          skipDateKey = if (allDueCheckedToday) todayKey else null,
+          respectCheckedToday = true
+        ) ?: continue
+
+        scheduleSingleAlarm(
+          context,
+          merged.notifId,
+          merged.todoIdCsv,
+          merged.title,
+          merged.body,
+          REPEAT_RULE_MED_SLOT,
+          merged.slot,
+          "",
+          merged.triggerAtMs
+        )
+
+        saved.put(
+          JSONObject().apply {
+            put("notifId", merged.notifId)
+            put("id", merged.todoIdCsv)
+            put("title", merged.title)
+            put("body", merged.body)
+            put("repeatRule", REPEAT_RULE_MED_SLOT)
+            put("slot", merged.slot)
+            put("dosage", "")
+            put("triggerAtMs", merged.triggerAtMs)
+          }
+        )
+        count++
+      }
     } catch (_: Exception) {
     }
 
@@ -954,11 +1276,85 @@ object ReminderAlarmHelper {
         if (oldTodoId.isNotEmpty()) {
           dismissActiveNotificationsByTodoId(context, oldTodoId)
         }
+        val oldSlot = oldObj.optString("slot", "")
+        if (oldSlot.isNotEmpty() && oldObj.optString("repeatRule", "") == REPEAT_RULE_MED_SLOT) {
+          dismissActiveNotificationsBySlot(context, oldSlot)
+        }
       }
     }
 
-    prefs.edit().putString(KEY_ALARMS_JSON, saved.toString()).apply()
+    prefs.edit()
+      .putString(KEY_ALARMS_JSON, saved.toString())
+      .putString(KEY_MED_PLANS_JSON, savedMedPlans.toString())
+      .putString(KEY_MED_PLANS_DATE, todayKey)
+      .apply()
     return count
+  }
+
+  fun rescheduleMedSlotAfterFire(context: Context, slot: String, firedTriggerMs: Long) {
+    if (slot.isEmpty()) return
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val rawPlans = prefs.getString(KEY_MED_PLANS_JSON, "[]") ?: "[]"
+    try {
+      val plans = parseMedPlansArray(JSONArray(rawPlans))
+      if (plans.isEmpty()) return
+      val firedCal = Calendar.getInstance().apply { timeInMillis = firedTriggerMs }
+      val firedDateKey = calendarToDateKey(firedCal)
+      val refNow = maxOf(System.currentTimeMillis(), firedTriggerMs)
+      val todayKey = calendarToDateKey(Calendar.getInstance().apply { timeInMillis = refNow })
+
+      val next = computeNextMergedMedSlotAlarm(
+        plans = plans,
+        slotHHMM = slot,
+        nowMs = refNow,
+        todayDateKey = todayKey,
+        skipDateKey = firedDateKey,
+        respectCheckedToday = false
+      ) ?: return
+
+      scheduleSingleAlarm(
+        context,
+        next.notifId,
+        next.todoIdCsv,
+        next.title,
+        next.body,
+        REPEAT_RULE_MED_SLOT,
+        next.slot,
+        "",
+        next.triggerAtMs
+      )
+
+      val rawAlarms = prefs.getString(KEY_ALARMS_JSON, "[]") ?: "[]"
+      val arr = JSONArray(rawAlarms)
+      var updated = false
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        if (obj.optInt("notifId", -1) == next.notifId) {
+          obj.put("id", next.todoIdCsv)
+          obj.put("title", next.title)
+          obj.put("body", next.body)
+          obj.put("triggerAtMs", next.triggerAtMs)
+          updated = true
+          break
+        }
+      }
+      if (!updated) {
+        arr.put(
+          JSONObject().apply {
+            put("notifId", next.notifId)
+            put("id", next.todoIdCsv)
+            put("title", next.title)
+            put("body", next.body)
+            put("repeatRule", REPEAT_RULE_MED_SLOT)
+            put("slot", next.slot)
+            put("dosage", "")
+            put("triggerAtMs", next.triggerAtMs)
+          }
+        )
+      }
+      prefs.edit().putString(KEY_ALARMS_JSON, arr.toString()).apply()
+    } catch (_: Exception) {
+    }
   }
 
   fun updateSavedAlarmTime(context: Context, notifId: Int, nextTriggerMs: Long) {
@@ -982,7 +1378,16 @@ object ReminderAlarmHelper {
     ensureChannel(context)
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val raw = prefs.getString(KEY_ALARMS_JSON, "[]") ?: "[]"
+    val rawPlans = prefs.getString(KEY_MED_PLANS_JSON, "[]") ?: "[]"
+    val savedPlansDate = prefs.getString(KEY_MED_PLANS_DATE, "") ?: ""
     val now = System.currentTimeMillis()
+    val todayKey = calendarToDateKey(Calendar.getInstance().apply { timeInMillis = now })
+    val sameDayAsSync = savedPlansDate == todayKey
+    val medPlans = try {
+      parseMedPlansArray(JSONArray(rawPlans))
+    } catch (_: Exception) {
+      emptyList()
+    }
     try {
       val arr = JSONArray(raw)
       for (i in 0 until arr.length()) {
@@ -996,6 +1401,32 @@ object ReminderAlarmHelper {
         val dosage = obj.optString("dosage", "")
         var triggerAtMs = obj.optLong("triggerAtMs", 0L)
         if (notifId <= 0 || body.isEmpty() || triggerAtMs <= 0L) continue
+        if (repeatRule == REPEAT_RULE_MED_SLOT && slot.isNotEmpty() && medPlans.isNotEmpty()) {
+          val next = computeNextMergedMedSlotAlarm(
+            plans = medPlans,
+            slotHHMM = slot,
+            nowMs = now,
+            todayDateKey = todayKey,
+            skipDateKey = null,
+            respectCheckedToday = sameDayAsSync
+          ) ?: continue
+          obj.put("id", next.todoIdCsv)
+          obj.put("title", next.title)
+          obj.put("body", next.body)
+          obj.put("triggerAtMs", next.triggerAtMs)
+          scheduleSingleAlarm(
+            context,
+            next.notifId,
+            next.todoIdCsv,
+            next.title,
+            next.body,
+            REPEAT_RULE_MED_SLOT,
+            next.slot,
+            "",
+            next.triggerAtMs
+          )
+          continue
+        }
         if (triggerAtMs <= now) {
           if (repeatRule.isNotEmpty()) {
             triggerAtMs = computeNextRepeatMs(triggerAtMs, repeatRule) ?: continue
@@ -1203,7 +1634,9 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
 
     ReminderAlarmHelper.dispatchAlarmAlert(context, notifId, todoId, title, body, slot, dosage)
 
-    if (repeatRule.isNotEmpty()) {
+    if (repeatRule == "med_slot" && slot.isNotEmpty()) {
+      ReminderAlarmHelper.rescheduleMedSlotAfterFire(context, slot, triggerMs)
+    } else if (repeatRule.isNotEmpty()) {
       val nextMs = ReminderAlarmHelper.computeNextRepeatMs(triggerMs, repeatRule)
       if (nextMs != null) {
         ReminderAlarmHelper.scheduleSingleAlarm(

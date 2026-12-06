@@ -80,56 +80,31 @@ export const androidSettings = {
         });
       }
 
-      // 2. Enabled medications grouped by (repeatRule, slot) into merged alarms
-      const groups = new Map<
-        string,
-        { slot: string; repeatRule: string; meds: MedicationPlan[] }
-      >();
+      // 2. Enabled medications sent as raw plans so Kotlin merges across all repeat rules per slot
       for (const med of medications) {
         if (!med.enabled || !med.dailyTimes || med.dailyTimes.length === 0) {
           continue;
         }
-        const rule = med.repeatRule || "daily";
-        for (const slot of med.dailyTimes) {
-          const key = `${rule}|${slot}`;
-          const existing = groups.get(key);
-          if (existing) {
-            existing.meds.push(med);
-          } else {
-            groups.set(key, { slot, repeatRule: rule, meds: [med] });
-          }
-        }
-      }
-
-      for (const [key, g] of groups.entries()) {
-        const allCheckedToday = g.meds.every((m) =>
-          Boolean(m.checkins?.[todayKey]?.[g.slot])
+        const createdObj = med.createdAt ? new Date(med.createdAt) : null;
+        const createdDate =
+          createdObj && !Number.isNaN(createdObj.getTime())
+            ? toDateKey(createdObj)
+            : "";
+        const checkedMap = med.checkins?.[todayKey] ?? {};
+        const checkedTodaySlots = med.dailyTimes.filter((s) =>
+          Boolean(checkedMap[s])
         );
-        const title =
-          g.meds.length > 1
-            ? `💊 ${g.slot} 该吃药啦（共 ${g.meds.length} 种）`
-            : `💊 ${g.slot} 该吃药啦`;
-        const body = g.meds
-          .map((m) => {
-            let line = `• ${m.name}`;
-            if (m.dosage) line += ` · ${m.dosage}`;
-            if (m.note) line += `（${m.note}）`;
-            return line;
-          })
-          .join("\n");
-        const anchorMs = g.meds[0]?.createdAt ? Date.parse(g.meds[0].createdAt) : 0;
-
         payload.push({
-          id: `med_batch|${key}`,
-          todoIdCsv: g.meds.map((m) => m.id).join(","),
-          title,
-          body,
-          note: "",
-          dosage: "",
-          repeatRule: g.repeatRule,
-          triggerAtMs: Number.isNaN(anchorMs) ? 0 : anchorMs,
-          dailyTimes: [g.slot],
-          checkedTodaySlots: allCheckedToday ? [g.slot] : [],
+          kind: "med_plan",
+          id: med.id,
+          name: med.name,
+          dosage: med.dosage || "",
+          note: med.note || "",
+          repeatRule: med.repeatRule || "daily",
+          startDate: med.startDate || "",
+          createdDate,
+          dailyTimes: med.dailyTimes,
+          checkedTodaySlots,
         });
       }
 

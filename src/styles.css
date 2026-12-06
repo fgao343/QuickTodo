@@ -1252,6 +1252,10 @@ body,
   background: var(--danger);
 }
 
+.cal-dot.med-scheduled {
+  background: #14b8a6;
+}
+
 .time-chip-list {
   display: flex;
   flex-wrap: wrap;
@@ -1635,6 +1639,45 @@ body,
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+.interval-inline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.interval-num-input {
+  width: 64px !important;
+  text-align: center;
+  padding: 5px 6px !important;
+  flex: 0 0 auto;
+}
+
+.date-anchor-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.date-anchor-row .input {
+  flex: 1 1 140px;
+  min-width: 130px;
+}
+
+.med-schedule-preview {
+  margin-top: 4px;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.45;
 }
 
 .med-mgr-add-btn {
