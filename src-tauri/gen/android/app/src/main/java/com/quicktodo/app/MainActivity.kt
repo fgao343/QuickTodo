@@ -9,6 +9,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.webkit.JavascriptInterface
@@ -16,10 +18,30 @@ import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.core.app.NotificationManagerCompat
+import java.lang.ref.WeakReference
 
 class MainActivity : TauriActivity() {
   override val handleBackNavigation: Boolean = false
   private var appWebView: WebView? = null
+
+  companion object {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var activeWebViewRef: WeakReference<WebView>? = null
+
+    fun notifyPendingCheckinsUpdated() {
+      mainHandler.post {
+        val wv = activeWebViewRef?.get() ?: return@post
+        try {
+          wv.evaluateJavascript(
+            "(function(){ if (typeof window.__quicktodoDrainPendingCheckins === 'function') { window.__quicktodoDrainPendingCheckins(); } })()",
+            null
+          )
+        } catch (_: Exception) {
+        }
+      }
+    }
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
@@ -49,7 +71,20 @@ class MainActivity : TauriActivity() {
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     appWebView = webView
+    activeWebViewRef = WeakReference(webView)
     webView.addJavascriptInterface(AndroidSettingsBridge(this), "QuickTodoAndroid")
+  }
+
+  override fun onResume() {
+    super.onResume()
+    notifyPendingCheckinsUpdated()
+  }
+
+  override fun onDestroy() {
+    if (activeWebViewRef?.get() === appWebView) {
+      activeWebViewRef = null
+    }
+    super.onDestroy()
   }
 }
 
@@ -157,6 +192,14 @@ class AndroidSettingsBridge(private val activity: Activity) {
   }
 
   @JavascriptInterface
+  fun openExternalUrl(url: String) {
+    val clean = url.trim()
+    if (!clean.startsWith("https://") && !clean.startsWith("http://")) return
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean))
+    startIntentSafely(intent, fallbackToDetails = false)
+  }
+
+  @JavascriptInterface
   fun syncRemindersJson(itemsJson: String): Int {
     return ReminderAlarmHelper.syncAllFromJson(activity.applicationContext, itemsJson)
   }
@@ -185,9 +228,9 @@ class AndroidSettingsBridge(private val activity: Activity) {
       888888,
       "test_alarm",
       "⏰ QuickTodo 提醒测试",
-      "药A · 每次 2 粒（铃声与弹窗测试）🎉",
+      "药A · 每次 2 粒（铃声、弹窗与通知栏打卡测试）🎉",
       "",
-      "",
+      "测试",
       "每次 2 粒",
       triggerAt
     )

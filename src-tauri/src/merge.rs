@@ -1,6 +1,6 @@
 use crate::models::{
-    normalize_daily_times, normalize_med_repeat_rule, normalize_start_date, now_utc_iso, parse_utc,
-    prune_old_checkins, MedicationPlan, TodoItem, TodoStoreData,
+    normalize_daily_times, normalize_med_repeat_rule, normalize_start_date, now_utc_iso,
+    parse_every_n_days, parse_utc, prune_old_checkins, MedicationPlan, TodoItem, TodoStoreData,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -9,6 +9,25 @@ fn ts_gt(a: &str, b: &str) -> bool {
         (Some(da), Some(db)) => da > db,
         _ => a > b,
     }
+}
+
+fn ts_eq(a: &str, b: &str) -> bool {
+    match (parse_utc(a), parse_utc(b)) {
+        (Some(da), Some(db)) => da == db,
+        _ => a == b,
+    }
+}
+
+fn max_ts(a: &str, b: &str) -> String {
+    if ts_gt(b, a) {
+        b.to_string()
+    } else {
+        a.to_string()
+    }
+}
+
+fn med_rule_needs_anchor(rule: &str) -> bool {
+    parse_every_n_days(rule).is_some() || matches!(rule, "weekly" | "monthly")
 }
 
 /// Removes any legacy `is_deleted: true` entries, auto-migrates legacy v1.4.x medicine todos
@@ -141,7 +160,29 @@ fn merge_checkins(
     result
 }
 
-fn pick_newer_todo(a: &TodoItem, b: &TodoItem) -> TodoItem {
+fn todo_fields_changed(current: &TodoItem, base: &TodoItem) -> bool {
+    current.title != base.title
+        || current.note != base.note
+        || current.is_completed != base.is_completed
+        || current.is_pinned != base.is_pinned
+        || current.sort_order != base.sort_order
+        || current.tags != base.tags
+        || current.reminder_at != base.reminder_at
+        || current.repeat_rule != base.repeat_rule
+}
+
+fn pick_newer_todo(base: Option<&TodoItem>, a: &TodoItem, b: &TodoItem) -> TodoItem {
+    if let Some(base_item) = base {
+        let a_changed = todo_fields_changed(a, base_item);
+        let b_changed = todo_fields_changed(b, base_item);
+        if a_changed && !b_changed {
+            return a.clone();
+        }
+        if !a_changed && b_changed {
+            return b.clone();
+        }
+    }
+
     let ta = parse_utc(&a.updated_at);
     let tb = parse_utc(&b.updated_at);
 
@@ -167,27 +208,84 @@ fn todo_modified_since_base(current: &TodoItem, base: &TodoItem) -> bool {
     if ts_gt(&current.updated_at, &base.updated_at) {
         return true;
     }
-    current.title != base.title
-        || current.note != base.note
-        || current.is_completed != base.is_completed
-        || current.is_pinned != base.is_pinned
-        || current.tags != base.tags
-        || current.reminder_at != base.reminder_at
-        || current.repeat_rule != base.repeat_rule
+    todo_fields_changed(current, base)
 }
 
 fn pick_newer_med(base: Option<&MedicationPlan>, a: &MedicationPlan, b: &MedicationPlan) -> MedicationPlan {
-    let ta = parse_utc(&a.updated_at);
-    let tb = parse_utc(&b.updated_at);
-
-    let mut winner = match (ta, tb) {
-        (Some(da), Some(db)) if da != db => {
-            if da > db { a.clone() } else { b.clone() }
-        }
-        _ => {
-            if a.updated_at >= b.updated_at { a.clone() } else { b.clone() }
-        }
+    let a_is_newer = if ts_gt(&a.updated_at, &b.updated_at) {
+        true
+    } else if ts_gt(&b.updated_at, &a.updated_at) {
+        false
+    } else {
+        true
     };
+
+    let mut winner = if a_is_newer { a.clone() } else { b.clone() };
+    let other = if a_is_newer { b } else { a };
+
+    if let Some(base_med) = base {
+        if a.name != base_med.name && b.name == base_med.name {
+            winner.name = a.name.clone();
+        } else if b.name != base_med.name && a.name == base_med.name {
+            winner.name = b.name.clone();
+        }
+
+        if a.dosage != base_med.dosage && b.dosage == base_med.dosage {
+            winner.dosage = a.dosage.clone();
+        } else if b.dosage != base_med.dosage && a.dosage == base_med.dosage {
+            winner.dosage = b.dosage.clone();
+        }
+
+        if a.note != base_med.note && b.note == base_med.note {
+            winner.note = a.note.clone();
+        } else if b.note != base_med.note && a.note == base_med.note {
+            winner.note = b.note.clone();
+        }
+
+        if a.daily_times != base_med.daily_times && b.daily_times == base_med.daily_times {
+            winner.daily_times = a.daily_times.clone();
+        } else if b.daily_times != base_med.daily_times && a.daily_times == base_med.daily_times {
+            winner.daily_times = b.daily_times.clone();
+        }
+
+        if a.enabled != base_med.enabled && b.enabled == base_med.enabled {
+            winner.enabled = a.enabled;
+        } else if b.enabled != base_med.enabled && a.enabled == base_med.enabled {
+            winner.enabled = b.enabled;
+        }
+
+        let a_sched_changed =
+            a.repeat_rule != base_med.repeat_rule || a.start_date != base_med.start_date;
+        let b_sched_changed =
+            b.repeat_rule != base_med.repeat_rule || b.start_date != base_med.start_date;
+        if a_sched_changed && !b_sched_changed {
+            winner.repeat_rule = a.repeat_rule.clone();
+            winner.start_date = a.start_date.clone();
+        } else if !a_sched_changed && b_sched_changed {
+            winner.repeat_rule = b.repeat_rule.clone();
+            winner.start_date = b.start_date.clone();
+        } else if a_sched_changed && b_sched_changed && a.repeat_rule == b.repeat_rule {
+            if a.start_date != base_med.start_date && b.start_date == base_med.start_date {
+                winner.start_date = a.start_date.clone();
+            } else if b.start_date != base_med.start_date && a.start_date == base_med.start_date {
+                winner.start_date = b.start_date.clone();
+            } else if winner.start_date.is_none()
+                && med_rule_needs_anchor(&winner.repeat_rule)
+                && ts_eq(&a.updated_at, &b.updated_at)
+                && other.start_date.is_some()
+            {
+                winner.start_date = other.start_date.clone();
+            }
+        }
+
+        winner.updated_at = max_ts(&a.updated_at, &b.updated_at);
+    } else if a.repeat_rule == b.repeat_rule
+        && med_rule_needs_anchor(&winner.repeat_rule)
+        && winner.start_date.is_none()
+        && other.start_date.is_some()
+    {
+        winner.start_date = other.start_date.clone();
+    }
 
     winner.checkins = merge_checkins(base.map(|x| &x.checkins), &a.checkins, &b.checkins);
     winner
@@ -250,7 +348,7 @@ pub fn three_way_merge(
             local_map.get(id).copied(),
             remote_map.get(id).copied(),
         ) {
-            (_, Some(l), Some(r)) => items.push(pick_newer_todo(l, r)),
+            (b_opt, Some(l), Some(r)) => items.push(pick_newer_todo(b_opt, l, r)),
             (None, Some(l), None) => items.push(l.clone()),
             (Some(b), Some(l), None) => {
                 if todo_modified_since_base(l, b) {
@@ -484,5 +582,79 @@ mod tests {
         assert_eq!(merged.medications.len(), 1);
         assert_eq!(merged.medications[0].repeat_rule, "every:2");
         assert_eq!(merged.medications[0].start_date.as_deref(), Some("2026-12-06"));
+    }
+
+    #[test]
+    fn three_way_merge_preserves_start_date_against_newer_checkin_and_merges_fields() {
+        let mut base_med = make_med("m3", "隔天药", vec!["08:30"], "2026-12-06T01:00:00Z");
+        base_med.repeat_rule = "every:2".to_string();
+        base_med.start_date = Some("2026-12-06".to_string());
+
+        // Remote edited start_date to 2026-12-08 at 02:00
+        let mut remote_med = base_med.clone();
+        remote_med.start_date = Some("2026-12-08".to_string());
+        remote_med.updated_at = "2026-12-07T02:00:00Z".to_string();
+
+        // Local only checked in (and even had a newer updated_at from an older client!) + edited dosage
+        let mut local_med = base_med.clone();
+        local_med.dosage = "每次 2 片".to_string();
+        local_med
+            .checkins
+            .entry("2026-12-07".into())
+            .or_default()
+            .insert("08:30".into(), "08:35".into());
+        local_med.updated_at = "2026-12-07T04:30:00Z".to_string();
+
+        let base = TodoStoreData {
+            medications: vec![base_med],
+            ..Default::default()
+        };
+        let local = TodoStoreData {
+            medications: vec![local_med],
+            ..Default::default()
+        };
+        let remote = TodoStoreData {
+            medications: vec![remote_med],
+            ..Default::default()
+        };
+
+        let merged = three_way_merge(Some(&base), &local, &remote);
+        assert_eq!(merged.medications.len(), 1);
+        let m = &merged.medications[0];
+        assert_eq!(m.repeat_rule, "every:2");
+        assert_eq!(m.start_date.as_deref(), Some("2026-12-08"));
+        assert_eq!(m.dosage, "每次 2 片");
+        assert_eq!(
+            m.checkins
+                .get("2026-12-07")
+                .and_then(|d| d.get("08:30"))
+                .map(String::as_str),
+            Some("08:35")
+        );
+
+        // Also test base=None when winner lacks start_date for an every:N rule
+        let mut no_start_newer = make_med("m4", "隔天药2", vec!["08:30"], "2026-12-07T05:00:00Z");
+        no_start_newer.repeat_rule = "every:3".to_string();
+        no_start_newer.start_date = None;
+
+        let mut with_start_older = make_med("m4", "隔天药2", vec!["08:30"], "2026-12-07T03:00:00Z");
+        with_start_older.repeat_rule = "every:3".to_string();
+        with_start_older.start_date = Some("2026-12-09".to_string());
+
+        let merged_no_base = three_way_merge(
+            None,
+            &TodoStoreData {
+                medications: vec![no_start_newer],
+                ..Default::default()
+            },
+            &TodoStoreData {
+                medications: vec![with_start_older],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            merged_no_base.medications[0].start_date.as_deref(),
+            Some("2026-12-09")
+        );
     }
 }

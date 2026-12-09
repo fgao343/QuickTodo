@@ -69,6 +69,8 @@ export interface AppSettings {
   autoStart: boolean;
   reminderSound?: ReminderSoundId | string;
   sortMode?: "created_desc" | "created_asc" | string;
+  colorblindMode?: boolean;
+  autoCheckUpdate?: boolean;
   webdav: WebDavConfig;
 }
 
@@ -127,4 +129,18 @@ export interface PlatformInfo {
   isDesktop: boolean;
   platform: string;
   dataDir: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string;
+  assetName?: string | null;
+  assetUrl?: string | null;
+  assetSize?: number | null;
+  downloadUrl: string;
 }

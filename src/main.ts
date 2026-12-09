@@ -10,6 +10,7 @@ import type {
   RepeatRule,
   TodoItem,
   TrashItem,
+  UpdateCheckResult,
 } from "./types";
 import {
   dateKeyDiffDays,
@@ -100,6 +101,8 @@ interface UIState {
   calYear: number;
   calMonth: number; // 0..11
   calSelectedDate: string; // YYYY-MM-DD
+  calShowMedDots: boolean;
+  calExpandedMedSlot: string | null; // `${dateKey}|${slot}`
   selectedTag: string; // "__all__" | "__reminder__" | tagName
   searchQuery: string;
   sortMode: TodoSortMode;
@@ -132,6 +135,11 @@ interface UIState {
   activeMedReminder: MedReminderPayload | null;
   webdavTestMsg: string;
   showWebDavImportBox: boolean;
+  checkingUpdate: boolean;
+  updateInfo: UpdateCheckResult | null;
+  showUpdateModal: boolean;
+  dismissedUpdateVersion: string | null;
+  updateStatusText: string;
 }
 
 const initToday = new Date();
@@ -143,6 +151,8 @@ const state: UIState = {
     alwaysOnTop: false,
     globalShortcut: "Alt+Q",
     autoStart: false,
+    colorblindMode: false,
+    autoCheckUpdate: true,
     webdav: {
       enabled: false,
       serverUrl: "",
@@ -162,6 +172,8 @@ const state: UIState = {
   calYear: initToday.getFullYear(),
   calMonth: initToday.getMonth(),
   calSelectedDate: toDateKey(initToday),
+  calShowMedDots: false,
+  calExpandedMedSlot: null,
   selectedTag: "__all__",
   searchQuery: "",
   sortMode: loadSavedSortMode(),
@@ -194,6 +206,11 @@ const state: UIState = {
   activeMedReminder: null,
   webdavTestMsg: "",
   showWebDavImportBox: false,
+  checkingUpdate: false,
+  updateInfo: null,
+  showUpdateModal: false,
+  dismissedUpdateVersion: null,
+  updateStatusText: "",
 };
 
 let toastTimer: number | null = null;
@@ -366,6 +383,14 @@ function applyTheme(theme: string) {
   );
 }
 
+function applyColorblindMode(enabled: boolean) {
+  if (enabled) {
+    document.documentElement.setAttribute("data-colorblind", "true");
+  } else {
+    document.documentElement.removeAttribute("data-colorblind");
+  }
+}
+
 function scheduleAutoSync() {
   if (!state.settings.webdav.enabled || !state.settings.webdav.autoSync) return;
   if (autoSyncDebounce !== null) window.clearTimeout(autoSyncDebounce);
@@ -524,6 +549,10 @@ function medPlanToDraftRow(m: MedicationPlan): MedDraftRow {
     createdDate && !Number.isNaN(createdDate.getTime())
       ? toDateKey(createdDate)
       : toDateKey(new Date());
+  const rule = (m.repeatRule || "daily") as MedRepeatRule;
+  const defaultStart = medRuleNeedsAnchor(rule)
+    ? fallbackDate
+    : toDateKey(new Date());
   return {
     tempKey: nextMedTempKey(),
     id: m.id,
@@ -532,9 +561,9 @@ function medPlanToDraftRow(m: MedicationPlan): MedDraftRow {
     doseUnit: unit,
     note: m.note || "",
     dailyTimes: m.dailyTimes.length > 0 ? [...m.dailyTimes] : ["08:30"],
-    repeatRule: (m.repeatRule || "daily") as MedRepeatRule,
+    repeatRule: rule,
     intervalDays: everyN ?? 2,
-    startDate: m.startDate?.trim() || fallbackDate,
+    startDate: m.startDate?.trim() || defaultStart,
     enabled: m.enabled,
   };
 }
@@ -615,6 +644,75 @@ function captureExpandedMedRowFromDom() {
   if (enEl) row.enabled = enEl.checked;
 }
 
+const UPDATE_CHECK_STORAGE_KEY = "quicktodo.lastUpdateCheckAt";
+const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+function formatFileSize(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+async function openUpdateDownload(url: string, label = "下载链接") {
+  try {
+    await api.openExternalUrl(url);
+  } catch (err) {
+    showToast(`无法打开${label}：${String(err)}`);
+  }
+}
+
+async function runCheckForUpdates(opts: {
+  silent: boolean;
+  autoOpenDownloadOnFound?: boolean;
+}) {
+  if (state.checkingUpdate) return;
+  state.checkingUpdate = true;
+  if (!opts.silent) {
+    state.updateStatusText = "正在检查 GitHub Release…";
+    render();
+  }
+
+  try {
+    const res = await api.checkForUpdates();
+    try {
+      window.localStorage.setItem(UPDATE_CHECK_STORAGE_KEY, String(Date.now()));
+    } catch {
+      // ignore
+    }
+    state.updateInfo = res;
+    if (res.hasUpdate) {
+      state.updateStatusText = `发现新版本 v${res.latestVersion}`;
+      if (!opts.silent) {
+        state.dismissedUpdateVersion = null;
+        state.showUpdateModal = true;
+        render();
+        if (opts.autoOpenDownloadOnFound && res.downloadUrl) {
+          showToast(`发现新版本 v${res.latestVersion}，正在跳转下载…`);
+          void openUpdateDownload(res.downloadUrl);
+        } else {
+          showToast(`发现新版本 v${res.latestVersion}`);
+        }
+      }
+    } else {
+      state.updateStatusText = `当前已是最新 (v${res.currentVersion})`;
+      if (!opts.silent) {
+        showToast(`当前已是最新版本 (v${res.currentVersion})`);
+      }
+    }
+  } catch (err) {
+    const msg = String(err);
+    if (!opts.silent) {
+      state.updateStatusText = msg;
+      showToast(msg);
+    }
+  } finally {
+    state.checkingUpdate = false;
+    render();
+  }
+}
+
 function captureCurrentSettingsTabIntoDraft() {
   if (!state.settingsDraft) return;
   const d = state.settingsDraft;
@@ -623,10 +721,14 @@ function captureCurrentSettingsTabIntoDraft() {
     const top = document.getElementById("set-topmost") as HTMLInputElement | null;
     const auto = document.getElementById("set-autostart") as HTMLInputElement | null;
     const snd = document.getElementById("set-rem-sound") as HTMLSelectElement | null;
+    const cb = document.getElementById("set-colorblind") as HTMLInputElement | null;
+    const upd = document.getElementById("set-auto-update") as HTMLInputElement | null;
     if (sc && sc.value.trim()) d.globalShortcut = sc.value.trim();
     if (top) d.alwaysOnTop = top.checked;
     if (auto) d.autoStart = auto.checked;
     if (snd) d.reminderSound = snd.value || "chime";
+    if (cb) d.colorblindMode = cb.checked;
+    if (upd) d.autoCheckUpdate = upd.checked;
   } else if (state.settingsTab === "sync") {
     const en = document.getElementById("wd-enabled") as HTMLInputElement | null;
     const url = document.getElementById("wd-url") as HTMLInputElement | null;
@@ -1464,7 +1566,12 @@ function renderMedModal(): string {
               subParts.push(row.dailyTimes.join(" / "));
             }
             if (row.repeatRule && row.repeatRule !== "daily") {
-              subParts.push(repeatRuleText(row.repeatRule));
+              const repLabel = repeatRuleText(row.repeatRule);
+              if (medRuleNeedsAnchor(row.repeatRule) && row.startDate) {
+                subParts.push(`${repLabel}（起 ${row.startDate.slice(5)}）`);
+              } else {
+                subParts.push(repLabel);
+              }
             }
             if (!row.enabled) subParts.push("已停用");
 
@@ -2295,6 +2402,12 @@ function renderSettingsModal(): string {
             <button class="btn sm ${s.theme === "dark" ? "primary" : ""}" id="theme-opt-dark">深色</button>
           </div>
         </div>
+        <label class="switch-row">
+          <span>色弱友好模式（日历多形状高对比标记）</span>
+          <input type="checkbox" id="set-colorblind" ${
+            s.colorblindMode ? "checked" : ""
+          } />
+        </label>
         <div class="row">
           <span>提醒声音</span>
           <div class="row-wrap" style="flex-wrap:nowrap">
@@ -2359,6 +2472,39 @@ function renderSettingsModal(): string {
         </div>
       `
       }
+
+      <div class="settings-card">
+        <div class="row">
+          <div class="row-wrap">
+            <span>检查更新（GitHub Release）</span>
+            ${
+              state.updateInfo?.hasUpdate
+                ? `<span class="tag-pill" style="background:var(--accent-soft);color:var(--accent)">v${escapeHtml(
+                    state.updateInfo.latestVersion
+                  )} 可用</span>`
+                : state.updateInfo
+                ? `<span class="tag-pill" style="background:rgba(16,185,129,0.14);color:var(--success)">已是最新</span>`
+                : ""
+            }
+          </div>
+          <button class="btn sm primary" id="btn-check-update" ${
+            state.checkingUpdate ? "disabled" : ""
+          }>${state.checkingUpdate ? "检查中…" : "检查更新"}</button>
+        </div>
+        <label class="switch-row">
+          <span>启动时自动检查新版本</span>
+          <input type="checkbox" id="set-auto-update" ${
+            s.autoCheckUpdate !== false ? "checked" : ""
+          } />
+        </label>
+        ${
+          state.updateStatusText
+            ? `<div class="hint">${escapeHtml(state.updateStatusText)}</div>`
+            : `<div class="hint">发现新版时自动跳转下载${
+                isDesktop ? " Windows 安装文件" : "新版 APK 链接"
+              }</div>`
+        }
+      </div>
     `;
   } else if (tab === "reminder") {
     const st = androidSettings.getStatus();
@@ -2472,7 +2618,7 @@ function renderSettingsModal(): string {
   }
 
   return `
-    <div class="modal-backdrop" id="settings-backdrop">
+    <div class="modal-backdrop" id="settings-backdrop" data-settings-tab="${state.settingsTab}">
       <div class="modal">
         <div class="modal-header">
           <span>设置</span>
@@ -2483,7 +2629,7 @@ function renderSettingsModal(): string {
           ${bodyHtml}
         </div>
         <div class="modal-footer">
-          <span class="hint">QuickTodo v1.8.2</span>
+          <span class="hint">QuickTodo v1.8.3</span>
           <div class="row-wrap">
             <button class="btn" id="settings-cancel-btn">取消</button>
             <button class="btn primary" id="settings-save-btn">保存设置</button>
@@ -2543,6 +2689,55 @@ function renderRenameTagModal(): string {
           <div class="row-wrap">
             <button class="btn" id="rename-tag-cancel-btn">取消</button>
             <button class="btn primary" id="rename-tag-save-btn">保存</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderUpdateModal(): string {
+  if (!state.showUpdateModal || !state.updateInfo) return "";
+  const u = state.updateInfo;
+  const sizeStr = formatFileSize(u.assetSize);
+  const targetLabel = state.platform.isDesktop
+    ? "立即下载 Windows 新版"
+    : "立即下载新版 APK";
+  return `
+    <div class="modal-backdrop" id="update-backdrop">
+      <div class="modal" style="max-width:440px">
+        <div class="modal-header">
+          <span>🎉 发现新版本 v${escapeHtml(u.latestVersion)}</span>
+          <button class="icon-btn" id="close-update-btn">${icons.close}</button>
+        </div>
+        <div class="modal-body">
+          <div class="update-version-row">
+            <span class="tag-pill">当前 v${escapeHtml(u.currentVersion)}</span>
+            <span class="hint">→</span>
+            <span class="tag-pill" style="background:var(--accent-soft);color:var(--accent);font-weight:700">最新 v${escapeHtml(
+              u.latestVersion
+            )}</span>
+            ${
+              u.assetName
+                ? `<span class="hint">${escapeHtml(u.assetName)}${
+                    sizeStr ? ` · ${escapeHtml(sizeStr)}` : ""
+                  }</span>`
+                : ""
+            }
+          </div>
+          ${
+            u.releaseNotes
+              ? `<div class="update-notes">${renderMarkdownHtml(
+                  u.releaseNotes
+                )}</div>`
+              : `<div class="hint">点击下方按钮即可通过浏览器下载最新安装包。</div>`
+          }
+        </div>
+        <div class="modal-footer">
+          <button class="btn sm" id="update-open-release-btn">Release 页面</button>
+          <div class="row-wrap">
+            <button class="btn sm" id="update-later-btn">稍后再说</button>
+            <button class="btn sm primary" id="update-download-btn">${targetLabel}</button>
           </div>
         </div>
       </div>
@@ -2682,6 +2877,7 @@ function renderCalendarBoard(): string {
   const year = state.calYear;
   const month = state.calMonth;
   const todayKey = toDateKey(new Date());
+  const hasEnabledMeds = state.medications.some((m) => m.enabled);
 
   const activeTimedTodos = state.todos.filter(
     (t) => !t.isCompleted && Boolean(t.reminderAt)
@@ -2713,8 +2909,8 @@ function renderCalendarBoard(): string {
       dots.push(`<span class="cal-dot ${hasOneOff ? "" : "repeat"}"></span>`);
     }
 
-    // Medication dot: show a dot on any day with scheduled medications (past, today, or future)
-    if (medEntries.length > 0) {
+    // Medication dots are opt-in (off by default) so daily meds don't clutter every day of the month
+    if (state.calShowMedDots && medEntries.length > 0) {
       if (key <= todayKey) {
         const allMedDone = medEntries.every((e) => e.group.allDone);
         const anyMedOverdue = medEntries.some((e) => e.group.overdue);
@@ -2755,6 +2951,7 @@ function renderCalendarBoard(): string {
   const weekNames = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
   const dayLabel = `${sm}月${sd}日 ${weekNames[selDateObj.getDay()]}`;
 
+  const isFutureDay = state.calSelectedDate > todayKey;
   const medGroups = dayEntries.filter((e) => e.kind === "med-group");
   const medDone = medGroups.filter((e) => e.group.allDone).length;
 
@@ -2766,36 +2963,170 @@ function renderCalendarBoard(): string {
             if (entry.kind === "med-group") {
               const g = entry.group;
               const idsCsv = g.meds.map((m) => m.id).join(",");
-              const summary = g.meds
-                .map((m) => (m.dosage ? `${m.name} (${m.dosage})` : m.name))
-                .join("、");
-              return `
-                <div class="todo-card ${g.allDone ? "completed" : ""}">
-                  <span class="cal-item-time" ${
-                    g.overdue ? `style="color:var(--danger)"` : ""
-                  }>${escapeHtml(g.slot)}</span>
-                  <button
-                    class="check-btn ${g.allDone ? "checked" : ""}"
-                    data-med-batch-ids="${escapeHtml(idsCsv)}"
-                    data-med-batch-slot="${escapeHtml(g.slot)}"
-                    data-med-batch-date="${escapeHtml(state.calSelectedDate)}"
-                    data-med-batch-next="${g.allDone ? "0" : "1"}"
-                    title="${g.allDone ? "已全服，点击撤销" : "一键打卡该时段全部药品"}"
-                  >${g.allDone ? icons.check : ""}</button>
-                  <div class="todo-body" data-med-edit="${escapeHtml(
-                    g.meds[0]?.id ?? ""
-                  )}">
-                    <div class="todo-title">💊 ${escapeHtml(summary)}</div>
-                    <div class="todo-meta">
+              const slotKey = `${state.calSelectedDate}|${g.slot}`;
+              const isExpanded = state.calExpandedMedSlot === slotKey;
+              const statusHtml = isFutureDay
+                ? `<span class="cal-med-status upcoming">💊 计划服药 · ${g.meds.length} 种</span>`
+                : g.allDone
+                ? `<span class="dosage-pill">✓ 已全部服用</span>`
+                : g.overdue
+                ? `<span class="rem-pill overdue">未打卡${
+                    g.meds.length > 1 ? ` (${g.doneCount}/${g.meds.length})` : ""
+                  }</span>`
+                : `<span class="repeat-pill">💊 吃药提醒${
+                    g.meds.length > 1 ? ` (${g.doneCount}/${g.meds.length})` : ""
+                  }</span>`;
+
+              const medRowsHtml = g.meds
+                .map((m) => {
+                  const checkedAt =
+                    m.checkins?.[state.calSelectedDate]?.[g.slot] || "";
+                  const isChecked = Boolean(checkedAt);
+                  const repShort =
+                    m.repeatRule && m.repeatRule !== "daily"
+                      ? repeatRuleText(m.repeatRule)
+                      : "";
+                  return `
+                    <div class="cal-med-row ${isChecked ? "done" : ""}">
                       ${
-                        g.allDone
-                          ? `<span class="dosage-pill">✓ 已全部服用</span>`
-                          : g.overdue
-                          ? `<span class="rem-pill overdue">未打卡</span>`
-                          : `<span class="repeat-pill">吃药提醒</span>`
+                        !isFutureDay
+                          ? `<button
+                              class="cal-med-mini-check ${isChecked ? "checked" : ""}"
+                              data-med-toggle-one="${escapeHtml(m.id)}"
+                              data-med-slot="${escapeHtml(g.slot)}"
+                              data-med-date="${escapeHtml(state.calSelectedDate)}"
+                              title="${isChecked ? "点击撤销此药打卡" : "单独打卡此药"}"
+                            >${isChecked ? icons.check : ""}</button>`
+                          : `<span class="cal-med-bullet" aria-hidden="true"></span>`
                       }
+                      <div class="cal-med-row-content">
+                        <span class="cal-med-name">${escapeHtml(m.name)}</span>
+                        ${
+                          m.dosage
+                            ? `<span class="cal-med-dose">${escapeHtml(
+                                m.dosage
+                              )}</span>`
+                            : ""
+                        }
+                        ${
+                          repShort
+                            ? `<span class="cal-med-cycle">${escapeHtml(
+                                repShort
+                              )}</span>`
+                            : ""
+                        }
+                        ${
+                          m.note
+                            ? `<span class="cal-med-note">${escapeHtml(
+                                m.note
+                              )}</span>`
+                            : ""
+                        }
+                        ${
+                          isChecked && !isFutureDay
+                            ? `<span class="cal-med-checked-at">${escapeHtml(
+                                checkedAt
+                              )} 已服</span>`
+                            : ""
+                        }
+                      </div>
+                    </div>
+                  `;
+                })
+                .join("");
+
+              const detailDrawerHtml = isExpanded
+                ? `
+                  <div class="cal-med-detail">
+                    ${g.meds
+                      .map((m) => {
+                        const repLabel = repeatRuleText(m.repeatRule) || "每天";
+                        const anchorStr =
+                          medRuleNeedsAnchor(m.repeatRule) && m.startDate
+                            ? ` · 起 ${m.startDate}`
+                            : "";
+                        return `
+                          <div class="cal-med-detail-item">
+                            <div class="cal-med-detail-name">
+                              <strong>${escapeHtml(m.name)}</strong>${
+                          m.dosage ? ` · ${escapeHtml(m.dosage)}` : ""
+                        }
+                            </div>
+                            <div class="cal-med-detail-meta">
+                              <span>每日时段：${escapeHtml(
+                                m.dailyTimes.join(" / ")
+                              )}</span>
+                              <span>周期：${escapeHtml(repLabel)}${escapeHtml(
+                          anchorStr
+                        )}</span>
+                              ${
+                                m.note
+                                  ? `<span>备注：${escapeHtml(m.note)}</span>`
+                                  : ""
+                              }
+                            </div>
+                          </div>
+                        `;
+                      })
+                      .join("")}
+                    <div class="cal-med-detail-foot">
+                      <span class="hint">点卡片可收起详情</span>
+                      <button
+                        class="text-btn"
+                        data-med-edit="${escapeHtml(g.meds[0]?.id ?? "")}"
+                      >编辑吃药计划</button>
                     </div>
                   </div>
+                `
+                : "";
+
+              return `
+                <div class="cal-agenda-card cal-med-card ${
+                  g.allDone ? "completed" : ""
+                } ${isExpanded ? "expanded" : ""}" data-cal-med-toggle="${escapeHtml(
+                slotKey
+              )}">
+                  <div class="cal-med-head">
+                    <div class="cal-med-head-left">
+                      <span class="cal-item-time" ${
+                        g.overdue ? `style="color:var(--danger)"` : ""
+                      }>${escapeHtml(g.slot)}</span>
+                      ${statusHtml}
+                    </div>
+                    <div class="cal-med-head-right">
+                      ${
+                        !isFutureDay
+                          ? `<button
+                              class="cal-med-batch-btn ${g.allDone ? "done" : ""}"
+                              data-med-batch-ids="${escapeHtml(idsCsv)}"
+                              data-med-batch-slot="${escapeHtml(g.slot)}"
+                              data-med-batch-date="${escapeHtml(
+                                state.calSelectedDate
+                              )}"
+                              data-med-batch-next="${g.allDone ? "0" : "1"}"
+                              title="${
+                                g.allDone
+                                  ? "已全服，点击撤销"
+                                  : "一键打卡该时段全部药品"
+                              }"
+                            >${
+                              g.allDone
+                                ? "✓ 已服"
+                                : g.meds.length > 1
+                                ? "全服"
+                                : "打卡"
+                            }</button>`
+                          : ""
+                      }
+                      <span class="cal-med-chev" title="${
+                        isExpanded ? "收起详情" : "查看详情"
+                      }">${isExpanded ? "▾" : "▸"}</span>
+                    </div>
+                  </div>
+                  <div class="cal-med-items">
+                    ${medRowsHtml}
+                  </div>
+                  ${detailDrawerHtml}
                 </div>
               `;
             }
@@ -2803,7 +3134,7 @@ function renderCalendarBoard(): string {
             const { item, timeHHMM } = entry;
             const repTxt = repeatRuleText(item.repeatRule);
             return `
-              <div class="todo-card ${item.isPinned ? "pinned" : ""}">
+              <div class="todo-card cal-todo-card ${item.isPinned ? "pinned" : ""}">
                 <span class="cal-item-time">${escapeHtml(timeHHMM)}</span>
                 <button
                   class="check-btn"
@@ -2814,27 +3145,35 @@ function renderCalendarBoard(): string {
                 <div class="todo-body" data-action="edit" data-id="${escapeHtml(
                   item.id
                 )}">
-                  <div class="todo-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
+                  <div class="todo-title cal-todo-title">${escapeHtml(
+                    item.title
+                  )}</div>
                   ${
                     item.note
-                      ? `<div class="todo-note">${escapeHtml(
+                      ? `<div class="todo-note cal-todo-note">${escapeHtml(
                           formatNotePreview(item.note)
                         )}</div>`
                       : ""
                   }
-                  <div class="todo-meta">
-                    ${
-                      repTxt
-                        ? `<span class="repeat-pill">🔁 ${escapeHtml(repTxt)}</span>`
-                        : ""
-                    }
-                    ${item.tags
-                      .map(
-                        (t) =>
-                          `<span class="tag-pill">#${escapeHtml(t)}</span>`
-                      )
-                      .join("")}
-                  </div>
+                  ${
+                    repTxt || item.tags.length > 0
+                      ? `<div class="todo-meta">
+                          ${
+                            repTxt
+                              ? `<span class="repeat-pill">🔁 ${escapeHtml(
+                                  repTxt
+                                )}</span>`
+                              : ""
+                          }
+                          ${item.tags
+                            .map(
+                              (t) =>
+                                `<span class="tag-pill">#${escapeHtml(t)}</span>`
+                            )
+                            .join("")}
+                        </div>`
+                      : ""
+                  }
                 </div>
               </div>
             `;
@@ -2847,6 +3186,17 @@ function renderCalendarBoard(): string {
         <div class="cal-header">
           <span class="cal-month-title">${year}年${month + 1}月</span>
           <div class="cal-nav">
+            ${
+              hasEnabledMeds
+                ? `<button class="cal-med-toggle ${
+                    state.calShowMedDots ? "active" : ""
+                  }" id="cal-med-dots-btn" title="${
+                    state.calShowMedDots
+                      ? "隐藏月历吃药圆点"
+                      : "在月历上显示吃药状态圆点"
+                  }">💊 标记</button>`
+                : ""
+            }
             <button class="btn sm" id="cal-prev-btn">‹</button>
             <button class="btn sm" id="cal-today-btn">今天</button>
             <button class="btn sm" id="cal-next-btn">›</button>
@@ -2858,16 +3208,36 @@ function renderCalendarBoard(): string {
         <div class="cal-grid">
           ${cells.join("")}
         </div>
+        ${
+          state.calShowMedDots && hasEnabledMeds
+            ? `<div class="cal-legend">
+                <span><i class="cal-dot"></i>待办</span>
+                <span><i class="cal-dot repeat"></i>重复</span>
+                <span><i class="cal-dot done"></i>已全服</span>
+                <span><i class="cal-dot med-scheduled"></i>待服</span>
+                <span><i class="cal-dot missed"></i>未服</span>
+              </div>`
+            : ""
+        }
       </div>
 
       <div class="cal-agenda-head">
-        <span class="cal-agenda-title">${dayLabel} · ${dayEntries.length} 项安排${
-          medGroups.length > 0 ? `（吃药 ${medDone}/${medGroups.length} 顿）` : ""
-        }</span>
-        <button class="btn sm primary" id="cal-add-day-btn">+ 当日新建</button>
+        <div class="cal-agenda-title-wrap">
+          <span class="cal-agenda-title">${dayLabel} · ${dayEntries.length} 项安排</span>
+          ${
+            medGroups.length > 0
+              ? `<span class="cal-agenda-sub">${
+                  isFutureDay
+                    ? `吃药 ${medGroups.length} 顿`
+                    : `吃药 ${medDone}/${medGroups.length} 顿`
+                }</span>`
+              : ""
+          }
+        </div>
+        <button class="btn sm primary cal-add-btn" id="cal-add-day-btn">+ 当日新建</button>
       </div>
 
-      <div id="todo-list" style="display:flex;flex-direction:column;gap:7px">
+      <div id="todo-list" style="display:flex;flex-direction:column;gap:8px">
         ${agendaHtml}
       </div>
     </main>
@@ -2880,11 +3250,24 @@ function render() {
 
   const prevListScrollTop =
     document.getElementById("todo-list")?.scrollTop ?? 0;
+  const prevCalScrollTop =
+    document.getElementById("cal-board")?.scrollTop ?? 0;
   const prevDetailScrollEl = document.querySelector(
     ".detail-scroll"
   ) as HTMLElement | null;
   const prevDetailScrollTop = prevDetailScrollEl?.scrollTop ?? 0;
   const hadDetailPage = Boolean(document.getElementById("detail-page"));
+  const prevModalScrolls = new Map<string, number>();
+  document
+    .querySelectorAll<HTMLElement>(".modal-backdrop[id]")
+    .forEach((backdrop) => {
+      const body = backdrop.querySelector<HTMLElement>(".modal-body");
+      if (body && body.scrollTop > 0) {
+        prevModalScrolls.set(backdrop.id, body.scrollTop);
+      }
+    });
+  const prevSettingsTabAttr =
+    document.getElementById("settings-backdrop")?.dataset.settingsTab ?? null;
 
   const prevQuickInput = document.getElementById(
     "quick-input"
@@ -2967,6 +3350,30 @@ function render() {
           }
         </div>
       </header>
+
+      ${
+        state.updateInfo?.hasUpdate &&
+        state.dismissedUpdateVersion !== state.updateInfo.latestVersion
+          ? `
+        <div class="update-banner">
+          <div class="update-banner-left">
+            <span>🎉 发现新版本 <strong>v${escapeHtml(
+              state.updateInfo.latestVersion
+            )}</strong></span>
+          </div>
+          <div class="update-banner-actions">
+            <button class="btn sm primary" id="update-banner-download-btn">${
+              state.platform.isDesktop ? "下载更新" : "下载 APK"
+            }</button>
+            <button class="btn sm" id="update-banner-detail-btn">详情</button>
+            <button class="mini-btn" id="update-banner-dismiss-btn" title="暂不提醒">${
+              icons.close
+            }</button>
+          </div>
+        </div>
+      `
+          : ""
+      }
 
       ${
         state.activeReminder
@@ -3263,6 +3670,7 @@ function render() {
       ${renderSettingsModal()}
       ${renderMarkdownModal()}
       ${renderTrashModal()}
+      ${renderUpdateModal()}
     </div>
   `;
 
@@ -3274,6 +3682,10 @@ function render() {
   if (nextListEl && prevListScrollTop > 0) {
     nextListEl.scrollTop = prevListScrollTop;
   }
+  const nextCalEl = document.getElementById("cal-board");
+  if (nextCalEl && prevCalScrollTop > 0) {
+    nextCalEl.scrollTop = prevCalScrollTop;
+  }
   if (hadDetailPage && state.editingId) {
     const nextDetailScroll = document.querySelector(
       ".detail-scroll"
@@ -3282,6 +3694,21 @@ function render() {
       nextDetailScroll.scrollTop = prevDetailScrollTop;
     }
   }
+  prevModalScrolls.forEach((scrollTop, backdropId) => {
+    if (
+      backdropId === "settings-backdrop" &&
+      prevSettingsTabAttr !== null &&
+      prevSettingsTabAttr !== state.settingsTab
+    ) {
+      return;
+    }
+    const body = document
+      .getElementById(backdropId)
+      ?.querySelector<HTMLElement>(".modal-body");
+    if (body) {
+      body.scrollTop = scrollTop;
+    }
+  });
 
   const quickEl = document.getElementById(
     "quick-input"
@@ -3322,6 +3749,10 @@ function bindEvents() {
   });
 
   // Calendar controls
+  document.getElementById("cal-med-dots-btn")?.addEventListener("click", () => {
+    state.calShowMedDots = !state.calShowMedDots;
+    render();
+  });
   document.getElementById("cal-prev-btn")?.addEventListener("click", () => {
     if (state.calMonth === 0) {
       state.calYear -= 1;
@@ -3345,6 +3776,7 @@ function bindEvents() {
     state.calYear = now.getFullYear();
     state.calMonth = now.getMonth();
     state.calSelectedDate = toDateKey(now);
+    state.calExpandedMedSlot = null;
     render();
   });
   document.querySelectorAll<HTMLButtonElement>("[data-cal-date]").forEach((btn) => {
@@ -3354,10 +3786,24 @@ function bindEvents() {
       const [y, m] = key.split("-").map(Number);
       state.calYear = y;
       state.calMonth = m - 1;
+      if (state.calSelectedDate !== key) {
+        state.calExpandedMedSlot = null;
+      }
       state.calSelectedDate = key;
       render();
     });
   });
+  document
+    .querySelectorAll<HTMLElement>("[data-cal-med-toggle]")
+    .forEach((card) => {
+      card.addEventListener("click", () => {
+        const slotKey = card.dataset.calMedToggle || null;
+        if (!slotKey) return;
+        state.calExpandedMedSlot =
+          state.calExpandedMedSlot === slotKey ? null : slotKey;
+        render();
+      });
+    });
   document.getElementById("cal-add-day-btn")?.addEventListener("click", () => {
     state.quickReminderAt = fromLocalDatetimeInput(
       `${state.calSelectedDate}T09:00`
@@ -3412,6 +3858,67 @@ function bindEvents() {
   document.getElementById("btn-hide")?.addEventListener("click", () => {
     void api.hideMainWindow();
   });
+
+  // Update Banner Events
+  document
+    .getElementById("update-banner-download-btn")
+    ?.addEventListener("click", () => {
+      const url = state.updateInfo?.downloadUrl || state.updateInfo?.releaseUrl;
+      if (url) {
+        showToast("正在打开下载链接…");
+        void openUpdateDownload(url);
+      }
+    });
+  document
+    .getElementById("update-banner-detail-btn")
+    ?.addEventListener("click", () => {
+      state.showUpdateModal = true;
+      render();
+    });
+  document
+    .getElementById("update-banner-dismiss-btn")
+    ?.addEventListener("click", () => {
+      if (state.updateInfo) {
+        state.dismissedUpdateVersion = state.updateInfo.latestVersion;
+      }
+      render();
+    });
+
+  // Update Details Modal Events
+  if (state.showUpdateModal && state.updateInfo) {
+    const closeUpdate = () => {
+      state.showUpdateModal = false;
+      render();
+    };
+    document
+      .getElementById("close-update-btn")
+      ?.addEventListener("click", closeUpdate);
+    document
+      .getElementById("update-later-btn")
+      ?.addEventListener("click", closeUpdate);
+    document
+      .getElementById("update-backdrop")
+      ?.addEventListener("click", (e) => {
+        if (e.target === e.currentTarget) closeUpdate();
+      });
+    document
+      .getElementById("update-open-release-btn")
+      ?.addEventListener("click", () => {
+        if (state.updateInfo?.releaseUrl) {
+          void openUpdateDownload(state.updateInfo.releaseUrl, "Release 页面");
+        }
+      });
+    document
+      .getElementById("update-download-btn")
+      ?.addEventListener("click", () => {
+        const url =
+          state.updateInfo?.downloadUrl || state.updateInfo?.releaseUrl;
+        if (url) {
+          showToast("正在打开下载链接…");
+          void openUpdateDownload(url);
+        }
+      });
+  }
 
   // Medication Reminder Banner
   document
@@ -3916,7 +4423,12 @@ function bindEvents() {
         if (dose) parts.push(dose);
         if (row.dailyTimes.length > 0) parts.push(row.dailyTimes.join(" / "));
         if (row.repeatRule && row.repeatRule !== "daily") {
-          parts.push(repeatRuleText(row.repeatRule));
+          const repLabel = repeatRuleText(row.repeatRule);
+          if (medRuleNeedsAnchor(row.repeatRule) && row.startDate) {
+            parts.push(`${repLabel}（起 ${row.startDate.slice(5)}）`);
+          } else {
+            parts.push(repLabel);
+          }
         }
         if (!row.enabled) parts.push("已停用");
         subEl.textContent = parts.join(" · ") || "点击设置用量与提醒时间";
@@ -3937,6 +4449,11 @@ function bindEvents() {
             Number(chip.dataset.mgrInterval) === row.intervalDays
           );
         });
+      document
+        .querySelectorAll<HTMLButtonElement>("[data-mgr-start]")
+        .forEach((chip) => {
+          chip.classList.toggle("active", chip.dataset.mgrStart === row.startDate);
+        });
     };
 
     ["med-mgr-name", "med-mgr-qty", "med-mgr-unit", "med-mgr-note"].forEach(
@@ -3955,10 +4472,10 @@ function bindEvents() {
       ?.addEventListener("input", syncRowPreview);
     document
       .getElementById("med-mgr-start-date")
-      ?.addEventListener("change", () => {
-        captureExpandedMedRowFromDom();
-        render();
-      });
+      ?.addEventListener("input", syncRowPreview);
+    document
+      .getElementById("med-mgr-start-date")
+      ?.addEventListener("change", syncRowPreview);
     document
       .querySelectorAll<HTMLButtonElement>("[data-mgr-interval]")
       .forEach((btn) => {
@@ -4197,9 +4714,10 @@ function bindEvents() {
           state.medManager = null;
           const hasTodayDoses = buildMedTimeGroups(toDateKey(new Date())).length > 0;
           state.medCardCollapsed = next.length > 0 && !hasTodayDoses;
-          state.viewMode = "list";
-          state.selectedTag = "__all__";
-          state.searchQuery = "";
+          if (state.viewMode !== "calendar") {
+            state.selectedTag = "__all__";
+            state.searchQuery = "";
+          }
           render();
           showToast(
             next.length > 0
@@ -4806,6 +5324,7 @@ function bindEvents() {
       state.settingsDraft = null;
       state.showWebDavImportBox = false;
       applyTheme(state.settings.theme);
+      applyColorblindMode(Boolean(state.settings.colorblindMode));
       androidSettings.setReminderSound(state.settings.reminderSound || "chime");
       render();
     };
@@ -4844,6 +5363,22 @@ function bindEvents() {
       applyTheme("dark");
       render();
     });
+    document
+      .getElementById("set-colorblind")
+      ?.addEventListener("change", (e) => {
+        const checked = (e.currentTarget as HTMLInputElement).checked;
+        if (state.settingsDraft) state.settingsDraft.colorblindMode = checked;
+        applyColorblindMode(checked);
+      });
+    document
+      .getElementById("btn-check-update")
+      ?.addEventListener("click", () => {
+        captureCurrentSettingsTabIntoDraft();
+        void runCheckForUpdates({
+          silent: false,
+          autoOpenDownloadOnFound: true,
+        });
+      });
 
     const soundSel = document.getElementById(
       "set-rem-sound"
@@ -5148,6 +5683,8 @@ function bindEvents() {
         const form = readSettingsForm();
         try {
           state.settings = await api.saveSettings(form);
+          applyTheme(state.settings.theme);
+          applyColorblindMode(Boolean(state.settings.colorblindMode));
           androidSettings.setReminderSound(
             state.settings.reminderSound || "chime"
           );
@@ -5245,17 +5782,22 @@ function bindEvents() {
   }
 }
 
+let drainingPendingCheckins = false;
+
 async function drainAndroidPendingCheckins() {
-  if (state.platform.isDesktop) return;
+  if (state.platform.isDesktop || drainingPendingCheckins) return;
   const pending = androidSettings.consumePendingCheckins();
   if (pending.length === 0) return;
+  drainingPendingCheckins = true;
   try {
     setMedsAndSyncAlarms(await api.applyPendingCheckins(pending), true);
     render();
-    showToast(`已同步 ${pending.length} 条锁屏吃药打卡 ✓`);
+    showToast(`已同步 ${pending.length} 条通知栏/锁屏吃药打卡 ✓`);
     scheduleAutoSync();
   } catch {
     // ignore
+  } finally {
+    drainingPendingCheckins = false;
   }
 }
 
@@ -5276,6 +5818,11 @@ function handleAndroidBack(): boolean {
     render();
     return true;
   }
+  if (state.showUpdateModal) {
+    state.showUpdateModal = false;
+    render();
+    return true;
+  }
   if (state.showSettings) {
     if (state.showWebDavImportBox) {
       state.showWebDavImportBox = false;
@@ -5285,6 +5832,7 @@ function handleAndroidBack(): boolean {
     state.showSettings = false;
     state.settingsDraft = null;
     applyTheme(state.settings.theme);
+    applyColorblindMode(Boolean(state.settings.colorblindMode));
     androidSettings.setReminderSound(state.settings.reminderSound || "chime");
     render();
     return true;
@@ -5335,8 +5883,18 @@ function handleAndroidBack(): boolean {
 }
 
 (
-  window as unknown as { __quicktodoHandleBack?: () => boolean }
+  window as unknown as {
+    __quicktodoHandleBack?: () => boolean;
+    __quicktodoDrainPendingCheckins?: () => void;
+  }
 ).__quicktodoHandleBack = handleAndroidBack;
+(
+  window as unknown as {
+    __quicktodoDrainPendingCheckins?: () => void;
+  }
+).__quicktodoDrainPendingCheckins = () => {
+  void drainAndroidPendingCheckins();
+};
 
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && !state.platform.isDesktop) {
@@ -5380,8 +5938,18 @@ window.addEventListener("keydown", (e) => {
     render();
     return;
   }
+  if (state.showUpdateModal) {
+    state.showUpdateModal = false;
+    render();
+    return;
+  }
   if (state.showSettings) {
     state.showSettings = false;
+    state.settingsDraft = null;
+    state.showWebDavImportBox = false;
+    applyTheme(state.settings.theme);
+    applyColorblindMode(Boolean(state.settings.colorblindMode));
+    androidSettings.setReminderSound(state.settings.reminderSound || "chime");
     render();
     return;
   }
@@ -5447,6 +6015,7 @@ async function bootstrap() {
       ? "WebDAV 已就绪"
       : "本地模式";
     applyTheme(settings.theme);
+    applyColorblindMode(Boolean(settings.colorblindMode));
     render();
     void api.notifyFrontendReady();
     focusQuickInput();
@@ -5490,6 +6059,22 @@ async function bootstrap() {
     setupPeriodicSync();
     if (settings.webdav.enabled && settings.webdav.autoSync) {
       window.setTimeout(() => void triggerSync(true), 1500);
+    }
+    if (settings.autoCheckUpdate !== false) {
+      let shouldCheck = true;
+      try {
+        const last = Number(
+          window.localStorage.getItem(UPDATE_CHECK_STORAGE_KEY) || "0"
+        );
+        if (Number.isFinite(last) && Date.now() - last < UPDATE_CHECK_INTERVAL_MS) {
+          shouldCheck = false;
+        }
+      } catch {
+        // ignore
+      }
+      if (shouldCheck) {
+        window.setTimeout(() => void runCheckForUpdates({ silent: true }), 4000);
+      }
     }
   } catch (err) {
     const root = document.getElementById("app");

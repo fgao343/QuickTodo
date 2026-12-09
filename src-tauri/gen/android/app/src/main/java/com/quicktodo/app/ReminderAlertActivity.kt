@@ -17,11 +17,26 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationManagerCompat
+import java.lang.ref.WeakReference
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 class ReminderAlertActivity : AppCompatActivity() {
+  companion object {
+    @Volatile
+    private var activeRef: WeakReference<ReminderAlertActivity>? = null
+
+    fun dismissIfShowing() {
+      val act = activeRef?.get() ?: return
+      act.runOnUiThread {
+        if (!act.isFinishing && !act.isDestroyed) {
+          act.finish()
+        }
+      }
+    }
+  }
+
   private var notifId: Int = 9999
   private var todoId: String = ""
   private var slotText: String = ""
@@ -31,6 +46,7 @@ class ReminderAlertActivity : AppCompatActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    activeRef = WeakReference(this)
     setupLockScreenFlags()
     readIntentData(intent)
     setContentView(buildUi())
@@ -56,6 +72,9 @@ class ReminderAlertActivity : AppCompatActivity() {
   }
 
   override fun onDestroy() {
+    if (activeRef?.get() === this) {
+      activeRef = null
+    }
     ReminderAlarmHelper.stopAllAlertEffects(applicationContext)
     super.onDestroy()
   }
@@ -174,11 +193,17 @@ class ReminderAlertActivity : AppCompatActivity() {
       layoutParams = btnParams(12)
       setOnClickListener {
         ReminderAlarmHelper.stopAllAlertEffects(applicationContext)
-        NotificationManagerCompat.from(this@ReminderAlertActivity).cancel(notifId)
+        ReminderAlarmHelper.dismissNotificationAndSnooze(applicationContext, notifId)
         if (slotText.isNotEmpty() && todoId.isNotEmpty()) {
-          ReminderAlarmHelper.recordPendingCheckin(applicationContext, todoId, slotText)
-          val msg = if (isMultiMed) "已全部打卡（$slotText）" else "已打卡（$slotText）"
-          Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+          if (todoId == "test_alarm") {
+            Toast.makeText(applicationContext, "✓ 测试打卡成功（不会写入正式数据）", Toast.LENGTH_SHORT).show()
+          } else {
+            ReminderAlarmHelper.dismissActiveNotificationsBySlot(applicationContext, slotText)
+            ReminderAlarmHelper.recordPendingCheckin(applicationContext, todoId, slotText)
+            MainActivity.notifyPendingCheckinsUpdated()
+            val msg = if (isMultiMed) "已全部打卡（$slotText）" else "已打卡（$slotText）"
+            Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
+          }
         }
         finish()
       }

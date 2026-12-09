@@ -7,6 +7,7 @@ mod merge;
 mod mobile_reminders;
 mod models;
 mod storage;
+mod updater;
 mod webdav;
 
 use crate::models::{
@@ -279,6 +280,8 @@ pub fn run() {
             commands::notify_frontend_ready,
             commands::play_system_beep,
             commands::open_data_dir,
+            commands::open_external_url,
+            commands::check_for_updates,
             commands::test_webdav,
             commands::sync_now,
         ])

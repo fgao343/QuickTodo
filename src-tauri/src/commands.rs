@@ -5,6 +5,7 @@ use crate::models::{
     PendingCheckinInput, PlatformInfo, SaveMedicationInput, SyncResult, TodoItem, TrashItem,
     UpdateTodoInput, WebDavConfig,
 };
+use crate::updater::{self, UpdateCheckResult};
 use crate::webdav;
 use crate::AppState;
 use chrono::{Duration, Utc};
@@ -67,6 +68,11 @@ pub fn get_todos(state: State<'_, AppState>) -> Result<Vec<TodoItem>, String> {
 
 #[tauri::command]
 pub fn get_medications(state: State<'_, AppState>) -> Result<Vec<MedicationPlan>, String> {
+    if let Ok(fresh) = state.storage.load_store() {
+        let mut guard = state.store.lock().map_err(|_| "状态锁异常".to_string())?;
+        *guard = fresh;
+        return Ok(sorted_medications(&guard.medications));
+    }
     let guard = state.store.lock().map_err(|_| "状态锁异常".to_string())?;
     Ok(sorted_medications(&guard.medications))
 }
@@ -402,7 +408,6 @@ pub fn toggle_medication_checkin(
         med.checkins.remove(&date_key);
     }
     prune_old_checkins(&mut med.checkins);
-    med.updated_at = now_utc_iso();
 
     state.storage.save_store(&mut guard)?;
     Ok(sorted_medications(&guard.medications))
@@ -417,7 +422,6 @@ pub fn batch_toggle_medication_slot(
     checked: bool,
 ) -> Result<Vec<MedicationPlan>, String> {
     let mut guard = state.store.lock().map_err(|_| "状态锁异常".to_string())?;
-    let now = now_utc_iso();
     let hhmm = now_local_hhmm();
     let mut changed = false;
 
@@ -425,20 +429,23 @@ pub fn batch_toggle_medication_slot(
         if !ids.contains(&med.id) {
             continue;
         }
+        let mut med_changed = false;
         let day_map = med.checkins.entry(date_key.clone()).or_default();
         if checked {
             if !day_map.contains_key(&slot) {
                 day_map.insert(slot.clone(), hhmm.clone());
-                changed = true;
+                med_changed = true;
             }
         } else if day_map.remove(&slot).is_some() {
-            changed = true;
+            med_changed = true;
         }
         if day_map.is_empty() {
             med.checkins.remove(&date_key);
         }
-        prune_old_checkins(&mut med.checkins);
-        med.updated_at = now.clone();
+        if med_changed {
+            prune_old_checkins(&mut med.checkins);
+            changed = true;
+        }
     }
 
     if changed {
@@ -458,7 +465,6 @@ pub fn apply_pending_checkins(
     }
 
     let mut guard = state.store.lock().map_err(|_| "状态锁异常".to_string())?;
-    let now = now_utc_iso();
     let mut changed = false;
 
     for entry in entries {
@@ -480,7 +486,6 @@ pub fn apply_pending_checkins(
                 if day_map.get(&entry.slot).map(|v| v != &ts).unwrap_or(true) {
                     day_map.insert(entry.slot.clone(), ts.clone());
                     prune_old_checkins(&mut med.checkins);
-                    med.updated_at = now.clone();
                     changed = true;
                 }
             }
@@ -789,6 +794,24 @@ pub fn open_data_dir(state: State<'_, AppState>) -> Result<(), String> {
     }
     let _ = &state;
     Ok(())
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("仅支持打开 http/https 链接".to_string());
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        crate::desktop::open_external_url(trimmed)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    updater::check_github_release().await
 }
 
 #[tauri::command]

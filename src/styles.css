@@ -43,6 +43,131 @@
   --shadow-md: 0 12px 28px rgba(0, 0, 0, 0.45);
 }
 
+/* Colorblind-Friendly Mode: keep normal app theme clean, upgrade calendar markers
+   with larger high-contrast shapes/symbols (Blue / Yellow / Orange / Hollow) + overdue ⚠ cue */
+[data-colorblind="true"] .rem-pill.overdue {
+  background: rgba(234, 88, 12, 0.14);
+  color: #c2410c;
+  border: 1.5px solid #ea580c;
+  font-weight: 700;
+}
+
+[data-theme="dark"][data-colorblind="true"] .rem-pill.overdue {
+  background: rgba(251, 146, 60, 0.2);
+  color: #fdba74;
+  border-color: #fb923c;
+}
+
+[data-colorblind="true"] .rem-pill.overdue::before {
+  content: "⚠ ";
+}
+
+[data-colorblind="true"] .cal-dots {
+  gap: 4px;
+  height: 10px;
+}
+
+/* 1. One-off Todo: vivid Blue solid circle ● */
+[data-colorblind="true"] .cal-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #1d6fff;
+}
+
+[data-theme="dark"][data-colorblind="true"] .cal-dot {
+  background: #56b4e9;
+}
+
+/* 2. Repeating Todo: bright Gold-Yellow diamond ◆ */
+[data-colorblind="true"] .cal-dot.repeat {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 1.5px;
+  background: #eab308;
+  border: 1px solid #a16207;
+  transform: rotate(45deg);
+}
+
+[data-theme="dark"][data-colorblind="true"] .cal-dot.repeat {
+  background: #facc15;
+  border-color: #fef08a;
+}
+
+/* 3. Medication All Done: crisp Blue checkmark ✓ */
+[data-colorblind="true"] .cal-dot.done {
+  width: auto;
+  height: 10px;
+  border-radius: 0;
+  background: transparent;
+  color: #0284c7;
+  font-size: 10px;
+  font-weight: 900;
+  font-style: normal;
+  line-height: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+[data-colorblind="true"] .cal-dot.done::before {
+  content: "✓";
+}
+
+[data-theme="dark"][data-colorblind="true"] .cal-dot.done {
+  color: #38bdf8;
+}
+
+/* 4. Medication Scheduled / Upcoming: hollow Blue ring ○ */
+[data-colorblind="true"] .cal-dot.med-scheduled {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: transparent;
+  border: 1.8px solid #0284c7;
+}
+
+[data-theme="dark"][data-colorblind="true"] .cal-dot.med-scheduled {
+  border-color: #38bdf8;
+}
+
+/* 5. Medication Missed / Overdue: high-contrast Orange triangle ▲ */
+[data-colorblind="true"] .cal-dot.missed {
+  width: 8px;
+  height: 7.5px;
+  border-radius: 0;
+  background: #ea580c;
+  clip-path: polygon(50% 0%, 0% 100%, 100% 100%);
+}
+
+[data-theme="dark"][data-colorblind="true"] .cal-dot.missed {
+  background: #fb923c;
+}
+
+/* Keep shapes legible on selected blue calendar cell */
+[data-colorblind="true"] .cal-day.selected .cal-dot {
+  background: #fff;
+}
+
+[data-colorblind="true"] .cal-day.selected .cal-dot.repeat {
+  background: #fde047;
+  border-color: #fff;
+}
+
+[data-colorblind="true"] .cal-day.selected .cal-dot.done {
+  background: transparent;
+  color: #fff;
+}
+
+[data-colorblind="true"] .cal-day.selected .cal-dot.med-scheduled {
+  background: transparent;
+  border-color: #fff;
+}
+
+[data-colorblind="true"] .cal-day.selected .cal-dot.missed {
+  background: #fed7aa;
+}
+
 * {
   box-sizing: border-box;
   margin: 0;
@@ -185,6 +310,53 @@ body,
 .reminder-banner-actions {
   display: flex;
   gap: 6px;
+}
+
+/* GitHub Release Update Banner & Modal */
+.update-banner {
+  margin: 0 14px 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.update-banner-left {
+  font-size: 12.5px;
+  color: var(--text);
+  min-width: 0;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.update-version-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.update-notes {
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  user-select: text;
 }
 
 /* Quick Capture Card */
@@ -1061,7 +1233,7 @@ body,
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  padding: 10px 10px 12px;
+  padding: 10px 10px 10px;
   box-shadow: var(--shadow-sm);
 }
 
@@ -1069,18 +1241,71 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   margin-bottom: 8px;
 }
 
 .cal-month-title {
   font-size: 14.5px;
   font-weight: 700;
+  white-space: nowrap;
 }
 
 .cal-nav {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+
+.cal-med-toggle {
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  border-radius: 99px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s;
+}
+
+.cal-med-toggle:hover {
+  border-color: rgba(20, 184, 166, 0.5);
+  color: var(--text);
+}
+
+.cal-med-toggle.active {
+  background: rgba(20, 184, 166, 0.14);
+  border-color: rgba(20, 184, 166, 0.55);
+  color: #0f766e;
+}
+
+[data-theme="dark"] .cal-med-toggle.active {
+  color: #5eead4;
+}
+
+.cal-legend {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.cal-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cal-legend i {
+  display: inline-block;
 }
 
 .cal-weekdays {
@@ -1103,13 +1328,13 @@ body,
   background: transparent;
   color: var(--text);
   border-radius: 9px;
-  padding: 5px 2px 4px;
+  padding: 4px 2px 3px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   cursor: pointer;
-  min-height: 40px;
+  min-height: 36px;
   transition: background 0.12s, border-color 0.12s;
 }
 
@@ -1171,19 +1396,293 @@ body,
   padding: 2px 2px 0;
 }
 
+.cal-agenda-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .cal-agenda-title {
   font-size: 13px;
   font-weight: 700;
   color: var(--text);
 }
 
+.cal-agenda-sub {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+
+.cal-add-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .cal-item-time {
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 700;
   color: var(--accent);
-  min-width: 42px;
+  min-width: 40px;
   padding-top: 2px;
   flex-shrink: 0;
+}
+
+.cal-agenda-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+}
+
+.cal-agenda-card:hover {
+  background: var(--surface-hover);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+}
+
+.cal-agenda-card.completed {
+  opacity: 0.78;
+}
+
+.cal-med-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cal-med-head-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cal-med-head-left .cal-item-time {
+  padding-top: 0;
+}
+
+.cal-med-head-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cal-med-status.upcoming {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: 99px;
+  background: rgba(20, 184, 166, 0.13);
+  color: #0f766e;
+  font-weight: 600;
+}
+
+[data-theme="dark"] .cal-med-status.upcoming {
+  color: #5eead4;
+}
+
+.cal-med-batch-btn {
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text);
+  border-radius: 99px;
+  padding: 2px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s;
+}
+
+.cal-med-batch-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.cal-med-batch-btn.done {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.4);
+  color: var(--success);
+}
+
+.cal-med-chev {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1;
+}
+
+.cal-med-items {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-left: 2px;
+}
+
+.cal-med-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 13px;
+  line-height: 1.42;
+}
+
+.cal-med-mini-check {
+  width: 17px;
+  height: 17px;
+  margin-top: 2px;
+  border-radius: 50%;
+  border: 1.6px solid var(--text-muted);
+  background: transparent;
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  padding: 0;
+  transition: all 0.15s;
+}
+
+.cal-med-mini-check svg {
+  width: 11px;
+  height: 11px;
+}
+
+.cal-med-mini-check:hover {
+  border-color: var(--accent);
+}
+
+.cal-med-mini-check.checked {
+  background: var(--success);
+  border-color: var(--success);
+}
+
+.cal-med-bullet {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #14b8a6;
+  margin: 7px 5px 0 5px;
+  flex-shrink: 0;
+}
+
+.cal-med-row-content {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cal-med-name {
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.cal-med-row.done .cal-med-name {
+  text-decoration: line-through;
+  color: var(--text-muted);
+}
+
+.cal-med-dose {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--surface-muted);
+  padding: 0 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.cal-med-cycle {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--star);
+  background: var(--star-soft);
+  padding: 0 6px;
+  border-radius: 99px;
+  white-space: nowrap;
+}
+
+.cal-med-note {
+  font-size: 12px;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.cal-med-checked-at {
+  font-size: 11px;
+  color: var(--success);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.cal-med-detail {
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cal-med-detail-item {
+  background: var(--surface-muted);
+  border-radius: 8px;
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cal-med-detail-name {
+  font-size: 12.5px;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.cal-med-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.cal-med-detail-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.cal-todo-card .cal-todo-title {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  word-break: break-word;
+}
+
+.cal-todo-card .cal-todo-note {
+  -webkit-line-clamp: 3;
 }
 
 .repeat-pill {

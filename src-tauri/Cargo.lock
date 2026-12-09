@@ -3065,7 +3065,7 @@ dependencies = [
 
 [[package]]
 name = "quicktodo"
-version = "1.8.2"
+version = "1.8.3"
 dependencies = [
  "chrono",
  "regex",

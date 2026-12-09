@@ -434,6 +434,10 @@ pub struct AppSettings {
     #[serde(default = "default_sort_mode")]
     pub sort_mode: String,
     #[serde(default)]
+    pub colorblind_mode: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+    #[serde(default)]
     pub webdav: WebDavConfig,
 }
 
@@ -462,6 +466,8 @@ impl Default for AppSettings {
             auto_start: false,
             reminder_sound: default_reminder_sound(),
             sort_mode: default_sort_mode(),
+            colorblind_mode: false,
+            auto_check_update: true,
             webdav: WebDavConfig::default(),
         }
     }

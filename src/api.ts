@@ -15,6 +15,7 @@ import type {
   SyncCommandResponse,
   TodoItem,
   TrashItem,
+  UpdateCheckResult,
   UpdateTodoInput,
   WebDavConfig,
 } from "./types";
@@ -34,6 +35,7 @@ interface QuickTodoAndroidBridge {
   openBatterySettings(): void;
   openExactAlarmSettings(): void;
   openAppDetailsSettings(): void;
+  openExternalUrl?(url: string): void;
   syncRemindersJson(itemsJson: string): number;
   consumePendingCheckinsJson(): string;
   scheduleTestReminder(delaySeconds: number): string;
@@ -139,6 +141,16 @@ export const androidSettings = {
   openBattery: () => getAndroidBridge()?.openBatterySettings(),
   openExactAlarm: () => getAndroidBridge()?.openExactAlarmSettings(),
   openAppDetails: () => getAndroidBridge()?.openAppDetailsSettings(),
+  openExternalUrl: (url: string): boolean => {
+    const b = getAndroidBridge();
+    if (!b?.openExternalUrl) return false;
+    try {
+      b.openExternalUrl(url);
+      return true;
+    } catch {
+      return false;
+    }
+  },
   setReminderSound: (soundId: string) =>
     getAndroidBridge()?.setReminderSound?.(soundId),
   previewReminderSound: (soundId: string) =>
@@ -206,6 +218,15 @@ export const api = {
   notifyFrontendReady: () => invoke<void>("notify_frontend_ready"),
   playSystemBeep: () => invoke<void>("play_system_beep"),
   openDataDir: () => invoke<void>("open_data_dir"),
+  checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
+  async openExternalUrl(url: string): Promise<void> {
+    if (androidSettings.openExternalUrl(url)) return;
+    try {
+      await invoke<void>("open_external_url", { url });
+    } catch {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  },
   testWebDav: (config: WebDavConfig) =>
     invoke<string>("test_webdav", { config }),
   syncNow: () => invoke<SyncCommandResponse>("sync_now"),

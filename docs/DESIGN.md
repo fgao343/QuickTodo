@@ -1,6 +1,6 @@
 # QuickTodo 产品与技术设计文档
 
-> **当前版本**：`v1.8.2`
+> **当前版本**：`v1.8.3`
 > **维护约定**：本文档为 QuickTodo 的唯一权威设计文档。**后续任何功能增删、交互调整、数据结构变更、提醒策略或构建配置修改，必须同步更新本文档**（以及相关的 `SYNC_PROTOCOL.md` / `README.md`）。
 
 ---
@@ -68,22 +68,27 @@ QuickTodo 是一款基于 **Tauri 2.0（Rust 后端 + TypeScript/HTML/CSS 共享
   - 底部提供 **`+ 新增一种药`** 按钮，可连续添加多药而不关闭弹窗。
 
 ### 2.3 应用内日历看板 (`📅`)
-- 月视图展示每天定时安排：同时投射**普通定时待办**与**按时间点合并的吃药分组**（药品生效下界为 `max(创建日, 开始日期)`，绝不向创建日前的历史日期误标漏服）。
-- 日期下方圆点保持极简克制（每天最多 1 个待办圆点 + 1 个吃药状态圆点）：
-  - **普通定时待办**：有定时待办显示 1 个蓝色圆点（纯重复待办为琥珀色）。
-  - **吃药状态圆点**（当天有服药安排即打点，无药不打点，含未来日期）：
-    - 绿色圆点：当日全部服药时段已打完
-    - 红色圆点：当日存在过点/往日未服时段
-    - 青绿色圆点：未来计划服药日或今日尚未到点且无漏服的服药日
-- 选中日期后下方列出当日时间轴，支持直接一键完成吃药时段打卡、完成待办或点击进入编辑。
+- **以“查看日程”为核心设计**：月视图同时投射**普通定时待办**与**按时间点合并的吃药分组**（药品生效下界为 `max(创建日, 开始日期)`，绝不向创建日前的历史日期误标漏服）。
+- **克制清爽的月历打点**：
+  - **默认仅展示普通定时待办圆点**（单次定时待办为蓝色圆点，纯重复待办为琥珀色圆点），避免每天吃药把整张月历铺满圆点造成视觉干扰。
+  - 当存在启用药品时，月历顶栏提供轻量 **`💊 标记`** 开关（默认关闭，按需开启）；开启后叠加吃药状态圆点及图例（绿色=当日全服、红色=存在过点/往日未服、青绿色=未来计划服药日或今日尚未到点）。
+- **选中日期下方的清晰日程时间轴**：
+  - 顶部日期栏紧凑防换行（`+ 当日新建` 单行固定）。
+  - **吃药时段卡片**：完整多行展示该时段每一种药的名称、剂量、非每日周期（如 `每 2 天`）、备注及打卡时间，不再单行截断省略；今日及往日支持整顿一键全服或单药独立打卡，未来日期以只读计划态展示防止误打卡；点击卡片**原地展开/收起只读日程详情**（完整时段、周期、起始日期与备注），不自动跳转编辑弹窗，仅在展开区底部提供显式「编辑吃药计划」入口。
+  - **普通定时待办卡片**：标题与正文摘要多行清晰展示（不单行截断），点击进入**只读详情阅读页**，返回后仍停留在日历当前选中日期。
 
 ### 2.4 顶栏精简与设置中心（分段 Tab）
 - **顶部工具栏保持极致精简**：
   - 桌面端：`[💊 吃药管理] [📅 日历] [📌 置顶] [↻ 同步] [🎛 设置] [× 隐藏]`
   - 手机端：`[💊 吃药管理] [📅 日历] [↻ 同步] [🎛 设置]`
   - 浅色/深色主题切换与 `todos.md` Markdown 预览均统一收纳进设置中心，避免顶栏拥挤。
-- **Windows 桌面端设置**：`常规与桌面`（主题、提醒声音选择与试听、全局快捷键录制、窗口置顶、开机静默自启、Markdown 预览、打开本地数据目录） | `WebDAV 同步`（支持坚果云模板、测试连接、立即同步，以及 **一键导出配置到剪贴板 / 从剪贴板或粘贴导入配置**，方便 PC 与手机秒级迁移凭据）。
-- **Android 手机端设置**：`常规`（主题、提醒声音选择与试听、Markdown 预览、本地最近删除入口） | `提醒权限`（通知/锁屏通知、锁屏全屏弹窗、后台耗电无限制、10 秒锁屏实测按钮） | `WebDAV 同步`（同样支持一键导出到剪贴板与自动读取剪贴板/粘贴框回退导入）。
+- **Windows 桌面端设置**：`常规与桌面`（主题、**色弱友好模式**、提醒声音选择与试听、全局快捷键录制、窗口置顶、开机静默自启、Markdown 预览、打开本地数据目录、**检查更新**） | `WebDAV 同步`（支持坚果云模板、测试连接、立即同步，以及 **一键导出配置到剪贴板 / 从剪贴板或粘贴导入配置**，方便 PC 与手机秒级迁移凭据）。
+- **Android 手机端设置**：`常规`（主题、**色弱友好模式**、提醒声音选择与试听、Markdown 预览、本地最近删除入口、**检查更新**） | `提醒权限`（通知/锁屏通知、锁屏全屏弹窗、后台耗电无限制、10 秒锁屏实测按钮） | `WebDAV 同步`（同样支持一键导出到剪贴板与自动读取剪贴板/粘贴框回退导入）。
+- **GitHub Releases 自动检查更新（`settings.autoCheckUpdate`，默认开启）**：
+  - 后端 `src-tauri/src/updater.rs` 通过 GitHub API（`fgao343/QuickTodo` `releases/latest`）比对语义化版本号，并自动匹配对应平台安装包资产（Android 匹配 `.apk`，Windows 匹配 `QuickTodo.exe` / `.exe`，缺省回退至 Release 网页）。
+  - 启动时每 6 小时最多静默检查一次；发现新版本时顶部展示轻量更新条（支持一键跳转下载、查看 Markdown 更新日志或暂不提醒）。
+  - 在 **设置 → 常规** 点击 **「检查更新」** 时：若检测到新版本，自动调用系统浏览器打开对应平台下载链接（Android 直接拉起 APK 下载页 / Windows 拉起 `.exe` 下载）并同时弹出更新详情窗。
+- **色弱友好模式（`settings.colorblindMode`，双端本地持久化，兼容浅色/深色主题）**：保留应用原有清爽界面配色不变，重点强化**日历标记区分度**（放大至 7–8px 并采用蓝/黄/橙高对比色 + 5 种不同形状/符号：蓝实心圆 `●`=定时待办、金黄菱形 `◆`=重复待办、蓝对勾 `✓`=当日全服、空心蓝环 `○`=吃药待服、亮橙三角 `▲`=吃药漏服），同时为逾期/未打卡胶囊补充 `⚠` 标识与橙色边框。
 - **可选提醒声音（`settings.reminderSound`，双端一致，切换即试听）**：
   - `chime`（清脆风铃，默认）、`bell`（明亮铃铛）、`digital`（电子闹钟）、`soft`（温柔轻提示）、`system`（系统默认提示/闹钟铃声）、`mute`（静音仅弹窗）。
   - 桌面端通过 Web Audio API / 原生 `MessageBeep` 播放；Android 端由 `ReminderAlarmReceiver` 启动前台服务 **`ReminderPlaybackService`**（`foregroundServiceType="mediaPlayback"`，受 `setAlarmClock` 精确闹钟白名单豁免），同步申请瞬态 `AudioFocus`（戴蓝牙/有线耳机也能压低背景音乐清晰播报）并用 `MediaPlayer` 播放缓存 `.wav` 旋律（优先 `USAGE_ALARM`，闹钟音量为 0 时回退 `USAGE_MEDIA`）配合 `VIBRATE` 震动，彻底规避 ColorOS 后台广播进程冻结导致的无声问题；播完后 `STOP_FOREGROUND_DETACH` 保留通知栏卡片并自动释放服务。
@@ -109,7 +114,9 @@ QuickTodo 是一款基于 **Tauri 2.0（Rust 后端 + TypeScript/HTML/CSS 共享
     - 已启用药品以原始 `kind = "med_plan"` 计划列表持久化到 Kotlin `SharedPreferences`，由 `ReminderAlarmHelper.kt` 按时间槽 `slot` 动态计算下一次至少有 1 种药命中的日期，并将**当天该时间槽下所有不同周期命中的药品**（如每天 08:30 的 A药 + 隔天 08:30 的 B药）自动合并为**单条精确闹钟**（`notifId = stableId("med_slot#<slot>")`，`todoIdCsv = "idA,idB"`，标题 `💊 08:30 该吃药啦（共 2 种）`）。
   - `ReminderAlarmHelper.kt` 使用 `AlarmManager.setAlarmClock` 精确调度（避免 Doze 延迟），并在 `ReminderAlarmReceiver` 触发时自动调用 `rescheduleMedSlotAfterFire`（或普通待办的 `computeNextRepeatMs`）重新按规则合并续约下一次闹钟；`ReminderBootReceiver` 负责开机/覆盖安装后按持久化规则实时重算并恢复闹钟。
   - 到点时通过 `PowerManager` 短暂亮屏并拉起高优先级通知渠道 `quicktodo_alarm_reminders_v4`（走 `USAGE_ALARM` 闹钟音频通道 + 强震动）的 `setFullScreenIntent` → **`ReminderAlertActivity.kt`**（`showWhenLocked="true"`、`turnScreenOn="true"`）全屏弹窗，使用 `MediaPlayer`（`USAGE_ALARM` + `TYPE_ALARM` 循环响铃 30 秒，点按钮立停）与持续节奏震动，即使手机普通通知调低/静音也能响起。
-  - 用户在锁屏点击 **「✓ 全部已服 / 一键打卡」** 时，`recordPendingCheckin` 拆分 `todoIdCsv` 将所有对应药品 ID 写入 `SharedPreferences`；App 下次回到前台（`visibilitychange` / 启动时）自动调用 `apply_pending_checkins` 落盘并触发 WebDAV 自动同步。
+  - **通知栏与锁屏直接一键打卡**：
+    - 吃药提醒通知在 Android 通知栏卡片上直接提供 **`✓ 全部已服`**（单药为 `✓ 已服打卡`）与 **`10 分钟后再提醒`** 快捷操作按钮（由 `ReminderNotificationActionReceiver` 处理），无需打开 App 或解锁进入主界面即可在通知栏一键完成打卡或推迟；点击打卡后立即停止响铃/震动、关闭可能显示的锁屏弹窗并清除该时段通知。
+    - 无论是在通知栏还是在锁屏全屏页点击打卡，`recordPendingCheckin` 都会拆分 `todoIdCsv` 将所有对应药品 ID、准确触发日期与打卡时间写入 `SharedPreferences`（并同步标记本地缓存的今日已服时段防止重启误响）；若 App 进程仍在内存中，会立即通过 `MainActivity.notifyPendingCheckinsUpdated()` 触发前端落盘与 WebDAV 自动同步；若 App 处于关闭状态，下次启动或回到前台时自动调用 `apply_pending_checkins` 落盘并触发 WebDAV 同步。
   - **完成/打卡后自动清除通知栏提醒**：无论是在手机 App 内点击「一键全服」/ 勾选完成待办，还是在电脑端打卡后通过 WebDAV 同步回手机，`ReminderAlarmHelper.syncAllFromJson` 会自动按 `notifId`、时段 `EXTRA_SLOT` 与任务 `EXTRA_TODO_ID` 清除通知栏中对应的滞留提醒卡片、取消可能存在的 10 分钟推迟闹钟，并在响铃中自动停止 `ReminderPlaybackService`。
 - **ColorOS 等国产系统建议放行权限**：通知与锁屏通知、锁屏全屏弹窗 (`USE_FULL_SCREEN_INTENT`)、耗电管理 → 后台无限制。
 - **系统返回手势支持**：`MainActivity.kt` 覆写 `handleBackNavigation = false` 并注册 `OnBackPressedCallback`，将侧滑/按键返回转发给前端 `window.__quicktodoHandleBack()` 按层退出（提醒弹窗 → 吃药管理/标签管理/设置/预览/回收站弹窗 → 详情页内改名/加标签/编辑模式 → 详情阅读页 → 日历视图 → 清空搜索 → 返回「全部」视图），到达主页根视图时通过 `moveTaskToBack(true)` 平滑退居后台，避免误退应用。
@@ -154,7 +161,7 @@ QuickTodo 是一款基于 **Tauri 2.0（Rust 后端 + TypeScript/HTML/CSS 共享
 ## 5. 工程结构、构建与交付规范
 
 ### 5.1 关键源码路径
-- **Rust 后端** (`src-tauri/src/`)：`models.rs`（模型与时间工具）、`merge.rs`（三方合并与单元测试）、`storage.rs`（本地读写与回收站）、`markdown.rs`（Markdown 双向导出/解析）、`webdav.rs`（WebDAV 客户端）、`commands.rs`（Tauri Command 接口）、`desktop.rs`（桌面托盘/快捷键/自启）、`lib.rs`（初始化与提醒轮询）。
+- **Rust 后端** (`src-tauri/src/`)：`models.rs`（模型与时间工具）、`merge.rs`（三方合并与单元测试）、`storage.rs`（本地读写与回收站）、`markdown.rs`（Markdown 双向导出/解析）、`webdav.rs`（WebDAV 客户端）、`updater.rs`（GitHub Releases 检查更新与版本比对）、`commands.rs`（Tauri Command 接口）、`desktop.rs`（桌面托盘/快捷键/自启/外链打开）、`lib.rs`（初始化与提醒轮询）。
 - **Android 原生层** (`src-tauri/gen/android/app/src/main/java/com/quicktodo/app/`)：`MainActivity.kt`、`ReminderAlarmHelper.kt`、`ReminderAlertActivity.kt`。
 - **共享前端** (`src/`)：`main.ts`、`api.ts`、`types.ts`、`utils.ts`、`icons.ts`、`styles.css`。
 

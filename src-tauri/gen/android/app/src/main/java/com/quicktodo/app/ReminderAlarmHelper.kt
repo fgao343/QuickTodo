@@ -27,6 +27,7 @@ import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -61,6 +62,10 @@ object ReminderAlarmHelper {
   const val EXTRA_SLOT = "qt_slot"
   const val EXTRA_DOSAGE = "qt_dosage"
   const val EXTRA_TRIGGER_MS = "qt_trigger_ms"
+  const val EXTRA_DATE_KEY = "qt_date_key"
+
+  const val ACTION_MED_CHECKIN_PREFIX = "com.quicktodo.app.ACTION_MED_CHECKIN_"
+  const val ACTION_MED_SNOOZE_PREFIX = "com.quicktodo.app.ACTION_MED_SNOOZE_"
 
   private val mainHandler = Handler(Looper.getMainLooper())
   private var activePlayer: MediaPlayer? = null
@@ -544,6 +549,46 @@ object ReminderAlarmHelper {
     return PendingIntent.getBroadcast(context, notifId + 70000, intent, flags)
   }
 
+  private fun buildMedCheckinPendingIntent(
+    context: Context,
+    notifId: Int,
+    todoId: String,
+    slot: String,
+    dateKey: String
+  ): PendingIntent {
+    val intent = Intent(context, ReminderNotificationActionReceiver::class.java).apply {
+      action = "$ACTION_MED_CHECKIN_PREFIX$notifId"
+      putExtra(EXTRA_NOTIF_ID, notifId)
+      putExtra(EXTRA_TODO_ID, todoId)
+      putExtra(EXTRA_SLOT, slot)
+      putExtra(EXTRA_DATE_KEY, dateKey)
+    }
+    val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    return PendingIntent.getBroadcast(context, notifId + 120000, intent, flags)
+  }
+
+  private fun buildMedSnoozePendingIntent(
+    context: Context,
+    notifId: Int,
+    todoId: String,
+    title: String,
+    body: String,
+    slot: String,
+    dosage: String
+  ): PendingIntent {
+    val intent = Intent(context, ReminderNotificationActionReceiver::class.java).apply {
+      action = "$ACTION_MED_SNOOZE_PREFIX$notifId"
+      putExtra(EXTRA_NOTIF_ID, notifId)
+      putExtra(EXTRA_TODO_ID, todoId)
+      putExtra(EXTRA_TITLE, title)
+      putExtra(EXTRA_BODY, body)
+      putExtra(EXTRA_SLOT, slot)
+      putExtra(EXTRA_DOSAGE, dosage)
+    }
+    val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    return PendingIntent.getBroadcast(context, notifId + 140000, intent, flags)
+  }
+
   fun buildAlarmNotification(
     context: Context,
     notifId: Int,
@@ -594,6 +639,22 @@ object ReminderAlarmHelper {
           putString(EXTRA_SLOT, slot)
         }
       )
+
+    if (slot.isNotEmpty() && todoId.isNotEmpty()) {
+      val dateKey = calendarToDateKey(Calendar.getInstance())
+      val isMultiMed = todoId.contains(",")
+      val checkinLabel = if (isMultiMed) "✓ 全部已服" else "✓ 已服打卡"
+      builder.addAction(
+        0,
+        checkinLabel,
+        buildMedCheckinPendingIntent(context, notifId, todoId, slot, dateKey)
+      )
+      builder.addAction(
+        0,
+        "10 分钟后再提醒",
+        buildMedSnoozePendingIntent(context, notifId, todoId, title, body, slot, dosage)
+      )
+    }
 
     if (silentChannel) {
       builder.setSilent(true)
@@ -689,7 +750,7 @@ object ReminderAlarmHelper {
     }
   }
 
-  private fun dismissActiveNotificationsBySlot(context: Context, slot: String) {
+  fun dismissActiveNotificationsBySlot(context: Context, slot: String) {
     if (slot.isEmpty() || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
     try {
       val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
@@ -1442,12 +1503,18 @@ object ReminderAlarmHelper {
     }
   }
 
-  fun recordPendingCheckin(context: Context, todoIdOrCsv: String, slot: String) {
+  fun recordPendingCheckin(
+    context: Context,
+    todoIdOrCsv: String,
+    slot: String,
+    dateKeyOverride: String? = null
+  ) {
     if (todoIdOrCsv.isEmpty() || slot.isEmpty()) return
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val raw = prefs.getString(KEY_PENDING_CHECKINS, "[]") ?: "[]"
     val now = Date()
-    val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)
+    val todayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)
+    val dateKey = dateKeyOverride?.trim()?.takeIf { it.isNotEmpty() } ?: todayKey
     val checkedAt = SimpleDateFormat("HH:mm", Locale.US).format(now)
 
     val arr = try {
@@ -1455,9 +1522,11 @@ object ReminderAlarmHelper {
     } catch (_: Exception) {
       JSONArray()
     }
+    val checkedIds = HashSet<String>()
     for (part in todoIdOrCsv.split(",")) {
       val singleId = part.trim()
       if (singleId.isEmpty()) continue
+      checkedIds.add(singleId)
       arr.put(
         JSONObject().apply {
           put("todoId", singleId)
@@ -1467,7 +1536,44 @@ object ReminderAlarmHelper {
         }
       )
     }
-    prefs.edit().putString(KEY_PENDING_CHECKINS, arr.toString()).apply()
+    val editor = prefs.edit().putString(KEY_PENDING_CHECKINS, arr.toString())
+
+    // Also reflect today's check-in in cached med_plans_json so a reboot before app open won't re-fire
+    if (dateKey == todayKey && checkedIds.isNotEmpty()) {
+      val savedPlansDate = prefs.getString(KEY_MED_PLANS_DATE, "") ?: ""
+      val rawPlans = prefs.getString(KEY_MED_PLANS_JSON, "[]") ?: "[]"
+      if (savedPlansDate == todayKey && rawPlans != "[]") {
+        try {
+          val plansArr = JSONArray(rawPlans)
+          var modified = false
+          for (i in 0 until plansArr.length()) {
+            val obj = plansArr.optJSONObject(i) ?: continue
+            val planId = obj.optString("id", "").trim()
+            if (!checkedIds.contains(planId)) continue
+            val checkedArr = obj.optJSONArray("checkedTodaySlots") ?: JSONArray().also {
+              obj.put("checkedTodaySlots", it)
+            }
+            var exists = false
+            for (j in 0 until checkedArr.length()) {
+              if (checkedArr.optString(j, "").trim() == slot) {
+                exists = true
+                break
+              }
+            }
+            if (!exists) {
+              checkedArr.put(slot)
+              modified = true
+            }
+          }
+          if (modified) {
+            editor.putString(KEY_MED_PLANS_JSON, plansArr.toString())
+          }
+        } catch (_: Exception) {
+        }
+      }
+    }
+
+    editor.apply()
   }
 
   fun consumePendingCheckinsJson(context: Context): String {
@@ -1662,6 +1768,66 @@ class ReminderStopSoundReceiver : BroadcastReceiver() {
     try {
       context.stopService(Intent(context, ReminderPlaybackService::class.java))
     } catch (_: Exception) {
+    }
+  }
+}
+
+class ReminderNotificationActionReceiver : BroadcastReceiver() {
+  override fun onReceive(context: Context, intent: Intent) {
+    val action = intent.action ?: return
+    val notifId = intent.getIntExtra(ReminderAlarmHelper.EXTRA_NOTIF_ID, -1)
+    val todoId = intent.getStringExtra(ReminderAlarmHelper.EXTRA_TODO_ID) ?: ""
+    val slot = intent.getStringExtra(ReminderAlarmHelper.EXTRA_SLOT) ?: ""
+    val dateKey = intent.getStringExtra(ReminderAlarmHelper.EXTRA_DATE_KEY) ?: ""
+
+    ReminderAlarmHelper.stopAllAlertEffects(context)
+    ReminderAlertActivity.dismissIfShowing()
+
+    if (action.startsWith(ReminderAlarmHelper.ACTION_MED_CHECKIN_PREFIX)) {
+      if (notifId > 0) {
+        ReminderAlarmHelper.dismissNotificationAndSnooze(context, notifId)
+      }
+      if (slot.isNotEmpty() && todoId.isNotEmpty()) {
+        if (todoId == "test_alarm") {
+          Toast.makeText(
+            context.applicationContext,
+            "✓ 测试打卡成功（不会写入正式数据）",
+            Toast.LENGTH_SHORT
+          ).show()
+        } else {
+          ReminderAlarmHelper.dismissActiveNotificationsBySlot(context, slot)
+          ReminderAlarmHelper.recordPendingCheckin(
+            context.applicationContext,
+            todoId,
+            slot,
+            dateKey.ifBlank { null }
+          )
+          MainActivity.notifyPendingCheckinsUpdated()
+          val msg = if (todoId.contains(",")) "✓ 已全部打卡（$slot）" else "✓ 已打卡（$slot）"
+          Toast.makeText(context.applicationContext, msg, Toast.LENGTH_SHORT).show()
+        }
+      }
+    } else if (action.startsWith(ReminderAlarmHelper.ACTION_MED_SNOOZE_PREFIX)) {
+      if (notifId > 0) {
+        ReminderAlarmHelper.dismissNotificationAndSnooze(context, notifId)
+      }
+      val title = intent.getStringExtra(ReminderAlarmHelper.EXTRA_TITLE) ?: "⏰ QuickTodo 提醒"
+      val body = intent.getStringExtra(ReminderAlarmHelper.EXTRA_BODY) ?: "你有一条待办提醒到点了"
+      val dosage = intent.getStringExtra(ReminderAlarmHelper.EXTRA_DOSAGE) ?: ""
+      val snoozeNotifId = if (notifId > 0) notifId + 100000 else 199999
+      val nextMs = System.currentTimeMillis() + 10 * 60 * 1000L
+      ReminderAlarmHelper.scheduleSingleAlarm(
+        context.applicationContext,
+        snoozeNotifId,
+        todoId,
+        title,
+        body,
+        "",
+        slot,
+        dosage,
+        nextMs
+      )
+      Toast.makeText(context.applicationContext, "已推迟 10 分钟再提醒", Toast.LENGTH_SHORT).show()
     }
   }
 }

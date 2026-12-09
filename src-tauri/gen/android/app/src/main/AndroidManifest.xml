@@ -64,6 +64,9 @@
           android:name=".ReminderStopSoundReceiver"
           android:exported="false" />
         <receiver
+          android:name=".ReminderNotificationActionReceiver"
+          android:exported="false" />
+        <receiver
           android:name=".ReminderBootReceiver"
           android:exported="false">
           <intent-filter>
