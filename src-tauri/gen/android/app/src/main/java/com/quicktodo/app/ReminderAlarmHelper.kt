@@ -27,6 +27,7 @@ import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Base64
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -35,10 +36,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.PI
 import kotlin.math.asin
 import kotlin.math.exp
@@ -52,6 +56,7 @@ object ReminderAlarmHelper {
   private const val KEY_MED_PLANS_DATE = "med_plans_date"
   private const val KEY_PENDING_CHECKINS = "pending_checkins_json"
   private const val KEY_REMINDER_SOUND = "reminder_sound_id"
+  private const val KEY_WEBDAV_CONFIG = "webdav_config_json"
   private const val REPEAT_RULE_MED_SLOT = "med_slot"
 
   const val EXTRA_NOTIF_ID = "qt_notif_id"
@@ -1503,19 +1508,142 @@ object ReminderAlarmHelper {
     }
   }
 
+  fun saveWebDavConfigJson(context: Context, configJson: String) {
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      .edit()
+      .putString(KEY_WEBDAV_CONFIG, configJson)
+      .apply()
+  }
+
+  fun pushCheckinToWebDavSync(
+    context: Context,
+    todoIdOrCsv: String,
+    slot: String,
+    dateKey: String,
+    checkedAt: String
+  ): Boolean {
+    if (todoIdOrCsv.isEmpty() || slot.isEmpty() || dateKey.isEmpty()) return false
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val rawCfg = prefs.getString(KEY_WEBDAV_CONFIG, "") ?: ""
+    if (rawCfg.isBlank()) return false
+
+    return try {
+      val cfg = JSONObject(rawCfg)
+      if (!cfg.optBoolean("enabled", false)) return false
+      val serverUrl = cfg.optString("serverUrl", "").trim().trimEnd('/')
+      if (!serverUrl.startsWith("http://") && !serverUrl.startsWith("https://")) return false
+      val remoteDir = cfg.optString("remoteDir", "QuickTodo").trim().trim('/')
+      val username = cfg.optString("username", "")
+      val password = cfg.optString("password", "")
+
+      val dirUrl = if (remoteDir.isEmpty()) serverUrl else "$serverUrl/$remoteDir"
+      val jsonUrl = "$dirUrl/todos.json"
+      val authHeader = "Basic " + Base64.encodeToString(
+        "$username:$password".toByteArray(Charsets.UTF_8),
+        Base64.NO_WRAP
+      )
+
+      val getConn = (URL(jsonUrl).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = 8000
+        readTimeout = 8000
+        instanceFollowRedirects = true
+        setRequestProperty("Authorization", authHeader)
+        setRequestProperty("User-Agent", "QuickTodo/${BuildConfig.VERSION_NAME}")
+      }
+      val getCode = getConn.responseCode
+      if (getCode !in 200..299) {
+        getConn.disconnect()
+        return false
+      }
+      val bodyText = getConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+      getConn.disconnect()
+      if (bodyText.isBlank()) return false
+
+      val root = JSONObject(bodyText)
+      val medsArr = root.optJSONArray("medications") ?: return false
+      val targetIds = todoIdOrCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+      if (targetIds.isEmpty()) return false
+
+      var modified = false
+      for (i in 0 until medsArr.length()) {
+        val medObj = medsArr.optJSONObject(i) ?: continue
+        val medId = medObj.optString("id", "").trim()
+        if (!targetIds.contains(medId)) continue
+        val checkins = medObj.optJSONObject("checkins") ?: JSONObject().also {
+          medObj.put("checkins", it)
+        }
+        val dayObj = checkins.optJSONObject(dateKey) ?: JSONObject().also {
+          checkins.put(dateKey, it)
+        }
+        if (dayObj.optString(slot, "").isEmpty()) {
+          dayObj.put(slot, checkedAt)
+          modified = true
+        }
+      }
+      if (!modified) return true
+
+      val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+        timeZone = TimeZone.getTimeZone("UTC")
+      }
+      root.put("lastModified", isoFmt.format(Date()))
+
+      val putBytes = root.toString(2).toByteArray(Charsets.UTF_8)
+      val putConn = (URL(jsonUrl).openConnection() as HttpURLConnection).apply {
+        requestMethod = "PUT"
+        connectTimeout = 8000
+        readTimeout = 8000
+        doOutput = true
+        instanceFollowRedirects = true
+        setRequestProperty("Authorization", authHeader)
+        setRequestProperty("User-Agent", "QuickTodo/${BuildConfig.VERSION_NAME}")
+        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        setFixedLengthStreamingMode(putBytes.size)
+      }
+      putConn.outputStream.use { it.write(putBytes) }
+      val putCode = putConn.responseCode
+      try {
+        (if (putCode in 200..299) putConn.inputStream else putConn.errorStream)?.close()
+      } catch (_: Exception) {
+      }
+      putConn.disconnect()
+      putCode in 200..299
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  fun pushCheckinToWebDavAsync(
+    context: Context,
+    todoIdOrCsv: String,
+    slot: String,
+    dateKey: String,
+    checkedAt: String,
+    onDone: (() -> Unit)? = null
+  ) {
+    val appCtx = context.applicationContext
+    Thread {
+      try {
+        pushCheckinToWebDavSync(appCtx, todoIdOrCsv, slot, dateKey, checkedAt)
+      } finally {
+        onDone?.invoke()
+      }
+    }.start()
+  }
+
   fun recordPendingCheckin(
     context: Context,
     todoIdOrCsv: String,
     slot: String,
     dateKeyOverride: String? = null
-  ) {
-    if (todoIdOrCsv.isEmpty() || slot.isEmpty()) return
-    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    val raw = prefs.getString(KEY_PENDING_CHECKINS, "[]") ?: "[]"
+  ): Pair<String, String> {
     val now = Date()
     val todayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)
     val dateKey = dateKeyOverride?.trim()?.takeIf { it.isNotEmpty() } ?: todayKey
     val checkedAt = SimpleDateFormat("HH:mm", Locale.US).format(now)
+    if (todoIdOrCsv.isEmpty() || slot.isEmpty()) return Pair(dateKey, checkedAt)
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val raw = prefs.getString(KEY_PENDING_CHECKINS, "[]") ?: "[]"
 
     val arr = try {
       JSONArray(raw)
@@ -1574,6 +1702,7 @@ object ReminderAlarmHelper {
     }
 
     editor.apply()
+    return Pair(dateKey, checkedAt)
   }
 
   fun consumePendingCheckinsJson(context: Context): String {
@@ -1796,7 +1925,7 @@ class ReminderNotificationActionReceiver : BroadcastReceiver() {
           ).show()
         } else {
           ReminderAlarmHelper.dismissActiveNotificationsBySlot(context, slot)
-          ReminderAlarmHelper.recordPendingCheckin(
+          val (recordedDate, recordedAt) = ReminderAlarmHelper.recordPendingCheckin(
             context.applicationContext,
             todoId,
             slot,
@@ -1805,6 +1934,20 @@ class ReminderNotificationActionReceiver : BroadcastReceiver() {
           MainActivity.notifyPendingCheckinsUpdated()
           val msg = if (todoId.contains(",")) "✓ 已全部打卡（$slot）" else "✓ 已打卡（$slot）"
           Toast.makeText(context.applicationContext, msg, Toast.LENGTH_SHORT).show()
+          // Push directly to WebDAV in background so PC sees the check-in even when phone app is closed/locked
+          val pendingResult = goAsync()
+          ReminderAlarmHelper.pushCheckinToWebDavAsync(
+            context.applicationContext,
+            todoId,
+            slot,
+            recordedDate,
+            recordedAt
+          ) {
+            try {
+              pendingResult.finish()
+            } catch (_: Exception) {
+            }
+          }
         }
       }
     } else if (action.startsWith(ReminderAlarmHelper.ACTION_MED_SNOOZE_PREFIX)) {

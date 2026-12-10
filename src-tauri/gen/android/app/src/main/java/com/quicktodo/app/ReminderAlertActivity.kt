@@ -199,8 +199,19 @@ class ReminderAlertActivity : AppCompatActivity() {
             Toast.makeText(applicationContext, "✓ 测试打卡成功（不会写入正式数据）", Toast.LENGTH_SHORT).show()
           } else {
             ReminderAlarmHelper.dismissActiveNotificationsBySlot(applicationContext, slotText)
-            ReminderAlarmHelper.recordPendingCheckin(applicationContext, todoId, slotText)
+            val (recordedDate, recordedAt) = ReminderAlarmHelper.recordPendingCheckin(
+              applicationContext,
+              todoId,
+              slotText
+            )
             MainActivity.notifyPendingCheckinsUpdated()
+            ReminderAlarmHelper.pushCheckinToWebDavAsync(
+              applicationContext,
+              todoId,
+              slotText,
+              recordedDate,
+              recordedAt
+            )
             val msg = if (isMultiMed) "已全部打卡（$slotText）" else "已打卡（$slotText）"
             Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show()
           }

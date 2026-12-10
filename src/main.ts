@@ -215,6 +215,7 @@ const state: UIState = {
 
 let toastTimer: number | null = null;
 let autoSyncDebounce: number | null = null;
+let pendingResync = false;
 let periodicSyncTimer: number | null = null;
 let draggedId: string | null = null;
 let lastChipClickTag = "";
@@ -395,8 +396,18 @@ function scheduleAutoSync() {
   if (!state.settings.webdav.enabled || !state.settings.webdav.autoSync) return;
   if (autoSyncDebounce !== null) window.clearTimeout(autoSyncDebounce);
   autoSyncDebounce = window.setTimeout(() => {
+    autoSyncDebounce = null;
     void triggerSync(true);
   }, 2800);
+}
+
+function flushAutoSyncNow() {
+  if (!state.settings.webdav.enabled || !state.settings.webdav.autoSync) return;
+  if (autoSyncDebounce !== null) {
+    window.clearTimeout(autoSyncDebounce);
+    autoSyncDebounce = null;
+  }
+  void triggerSync(true);
 }
 
 function setupPeriodicSync() {
@@ -753,7 +764,10 @@ async function triggerSync(silent: boolean) {
     }
     return;
   }
-  if (state.syncing) return;
+  if (state.syncing) {
+    pendingResync = true;
+    return;
+  }
 
   state.syncing = true;
   state.syncStatusText = "正在同步 WebDAV…";
@@ -774,6 +788,10 @@ async function triggerSync(silent: boolean) {
   } finally {
     state.syncing = false;
     render();
+    if (pendingResync) {
+      pendingResync = false;
+      void triggerSync(true);
+    }
   }
 }
 
@@ -910,7 +928,7 @@ async function handleToggleMedCheckin(
         ? `已撤销「${prev?.name ?? "药品"}」${slot} 打卡`
         : `已完成「${prev?.name ?? "药品"}」${slot} 打卡 ✓`
     );
-    scheduleAutoSync();
+    flushAutoSyncNow();
   } catch (err) {
     showToast(String(err));
   }
@@ -946,7 +964,7 @@ async function handleBatchMedSlot(
           : `已完成 ${slot} 吃药打卡 ✓`
         : `已撤销 ${slot} 打卡`
     );
-    scheduleAutoSync();
+    flushAutoSyncNow();
   } catch (err) {
     showToast(String(err));
   }
@@ -2629,7 +2647,7 @@ function renderSettingsModal(): string {
           ${bodyHtml}
         </div>
         <div class="modal-footer">
-          <span class="hint">QuickTodo v1.8.3</span>
+          <span class="hint">QuickTodo v1.8.4</span>
           <div class="row-wrap">
             <button class="btn" id="settings-cancel-btn">取消</button>
             <button class="btn primary" id="settings-save-btn">保存设置</button>
@@ -5666,6 +5684,7 @@ function bindEvents() {
         const form = readSettingsForm();
         try {
           state.settings = await api.saveSettings(form);
+          androidSettings.syncWebDavConfig(state.settings.webdav);
           state.settingsDraft = {
             ...state.settings,
             webdav: { ...state.settings.webdav },
@@ -5688,6 +5707,7 @@ function bindEvents() {
           androidSettings.setReminderSound(
             state.settings.reminderSound || "chime"
           );
+          androidSettings.syncWebDavConfig(state.settings.webdav);
           state.settingsDraft = null;
           state.showSettings = false;
           state.showWebDavImportBox = false;
@@ -5793,7 +5813,7 @@ async function drainAndroidPendingCheckins() {
     setMedsAndSyncAlarms(await api.applyPendingCheckins(pending), true);
     render();
     showToast(`已同步 ${pending.length} 条通知栏/锁屏吃药打卡 ✓`);
-    scheduleAutoSync();
+    flushAutoSyncNow();
   } catch {
     // ignore
   } finally {
@@ -5897,7 +5917,11 @@ function handleAndroidBack(): boolean {
 };
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !state.platform.isDesktop) {
+  if (document.hidden) {
+    if (autoSyncDebounce !== null) {
+      flushAutoSyncNow();
+    }
+  } else if (!state.platform.isDesktop) {
     void drainAndroidPendingCheckins();
     if (state.showSettings) render();
   }
@@ -6011,6 +6035,7 @@ async function bootstrap() {
 
     syncAndroidAlarms();
     androidSettings.setReminderSound(settings.reminderSound || "chime");
+    androidSettings.syncWebDavConfig(settings.webdav);
     state.syncStatusText = settings.webdav.enabled
       ? "WebDAV 已就绪"
       : "本地模式";

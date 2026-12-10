@@ -843,14 +843,21 @@ pub async fn sync_now(
     };
 
     let base_snapshot = state.storage.load_last_synced();
-    let (mut merged, result) =
+    let (uploaded, result) =
         webdav::sync_with_webdav(base_snapshot.as_ref(), &local_snapshot, &cfg).await?;
 
     let (visible_items, visible_meds) = {
         let mut guard = state.store.lock().map_err(|_| "状态锁异常".to_string())?;
-        state.storage.save_store(&mut merged)?;
-        let _ = state.storage.save_last_synced(&merged);
-        *guard = merged;
+        let mut final_store = if guard.last_modified != local_snapshot.last_modified {
+            // Preserve local edits/check-ins made while WebDAV network I/O was in flight
+            crate::merge::three_way_merge(Some(&local_snapshot), &guard, &uploaded)
+        } else {
+            uploaded.clone()
+        };
+        state.storage.save_store(&mut final_store)?;
+        // Record the exact snapshot that actually reached the cloud as the next merge base
+        let _ = state.storage.save_last_synced(&uploaded);
+        *guard = final_store;
         sync_mobile_reminders(&app, &guard.items);
         (
             active_sorted_items(&guard.items),

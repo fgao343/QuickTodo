@@ -1,6 +1,6 @@
 # QuickTodo 产品与技术设计文档
 
-> **当前版本**：`v1.8.3`
+> **当前版本**：`v1.8.4`
 > **维护约定**：本文档为 QuickTodo 的唯一权威设计文档。**后续任何功能增删、交互调整、数据结构变更、提醒策略或构建配置修改，必须同步更新本文档**（以及相关的 `SYNC_PROTOCOL.md` / `README.md`）。
 
 ---
@@ -116,7 +116,7 @@ QuickTodo 是一款基于 **Tauri 2.0（Rust 后端 + TypeScript/HTML/CSS 共享
   - 到点时通过 `PowerManager` 短暂亮屏并拉起高优先级通知渠道 `quicktodo_alarm_reminders_v4`（走 `USAGE_ALARM` 闹钟音频通道 + 强震动）的 `setFullScreenIntent` → **`ReminderAlertActivity.kt`**（`showWhenLocked="true"`、`turnScreenOn="true"`）全屏弹窗，使用 `MediaPlayer`（`USAGE_ALARM` + `TYPE_ALARM` 循环响铃 30 秒，点按钮立停）与持续节奏震动，即使手机普通通知调低/静音也能响起。
   - **通知栏与锁屏直接一键打卡**：
     - 吃药提醒通知在 Android 通知栏卡片上直接提供 **`✓ 全部已服`**（单药为 `✓ 已服打卡`）与 **`10 分钟后再提醒`** 快捷操作按钮（由 `ReminderNotificationActionReceiver` 处理），无需打开 App 或解锁进入主界面即可在通知栏一键完成打卡或推迟；点击打卡后立即停止响铃/震动、关闭可能显示的锁屏弹窗并清除该时段通知。
-    - 无论是在通知栏还是在锁屏全屏页点击打卡，`recordPendingCheckin` 都会拆分 `todoIdCsv` 将所有对应药品 ID、准确触发日期与打卡时间写入 `SharedPreferences`（并同步标记本地缓存的今日已服时段防止重启误响）；若 App 进程仍在内存中，会立即通过 `MainActivity.notifyPendingCheckinsUpdated()` 触发前端落盘与 WebDAV 自动同步；若 App 处于关闭状态，下次启动或回到前台时自动调用 `apply_pending_checkins` 落盘并触发 WebDAV 同步。
+    - 无论是在通知栏还是在锁屏全屏页点击打卡，`recordPendingCheckin` 都会拆分 `todoIdCsv` 将所有对应药品 ID、准确触发日期与打卡时间写入 `SharedPreferences`（并同步标记本地缓存的今日已服时段防止重启误响）；同时由原生后台线程（通知栏广播使用 `goAsync()`）**直接读取本机缓存的 WebDAV 配置并向云端 `todos.json` 写入本次打卡**，即使手机 App 已划掉或处于锁屏休眠状态也能立即同步到云端供 PC 拉取；若 App 进程仍在内存中，也会同步通过 `MainActivity.notifyPendingCheckinsUpdated()` 立即触发前端落盘与双向同步。
   - **完成/打卡后自动清除通知栏提醒**：无论是在手机 App 内点击「一键全服」/ 勾选完成待办，还是在电脑端打卡后通过 WebDAV 同步回手机，`ReminderAlarmHelper.syncAllFromJson` 会自动按 `notifId`、时段 `EXTRA_SLOT` 与任务 `EXTRA_TODO_ID` 清除通知栏中对应的滞留提醒卡片、取消可能存在的 10 分钟推迟闹钟，并在响铃中自动停止 `ReminderPlaybackService`。
 - **ColorOS 等国产系统建议放行权限**：通知与锁屏通知、锁屏全屏弹窗 (`USE_FULL_SCREEN_INTENT`)、耗电管理 → 后台无限制。
 - **系统返回手势支持**：`MainActivity.kt` 覆写 `handleBackNavigation = false` 并注册 `OnBackPressedCallback`，将侧滑/按键返回转发给前端 `window.__quicktodoHandleBack()` 按层退出（提醒弹窗 → 吃药管理/标签管理/设置/预览/回收站弹窗 → 详情页内改名/加标签/编辑模式 → 详情阅读页 → 日历视图 → 清空搜索 → 返回「全部」视图），到达主页根视图时通过 `moveTaskToBack(true)` 平滑退居后台，避免误退应用。

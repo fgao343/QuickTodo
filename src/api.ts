@@ -37,6 +37,7 @@ interface QuickTodoAndroidBridge {
   openAppDetailsSettings(): void;
   openExternalUrl?(url: string): void;
   syncRemindersJson(itemsJson: string): number;
+  syncWebDavConfigJson?(configJson: string): void;
   consumePendingCheckinsJson(): string;
   scheduleTestReminder(delaySeconds: number): string;
   setReminderSound?(soundId: string): void;
@@ -111,6 +112,15 @@ export const androidSettings = {
       }
 
       b.syncRemindersJson(JSON.stringify(payload));
+    } catch {
+      // ignore
+    }
+  },
+  syncWebDavConfig(cfg: WebDavConfig): void {
+    const b = getAndroidBridge();
+    if (!b?.syncWebDavConfigJson) return;
+    try {
+      b.syncWebDavConfigJson(JSON.stringify(cfg));
     } catch {
       // ignore
     }

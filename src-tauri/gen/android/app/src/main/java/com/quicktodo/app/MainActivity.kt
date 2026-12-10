@@ -205,6 +205,11 @@ class AndroidSettingsBridge(private val activity: Activity) {
   }
 
   @JavascriptInterface
+  fun syncWebDavConfigJson(configJson: String) {
+    ReminderAlarmHelper.saveWebDavConfigJson(activity.applicationContext, configJson)
+  }
+
+  @JavascriptInterface
   fun consumePendingCheckinsJson(): String {
     return ReminderAlarmHelper.consumePendingCheckinsJson(activity.applicationContext)
   }
