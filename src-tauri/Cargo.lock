@@ -3065,9 +3065,10 @@ dependencies = [
 
 [[package]]
 name = "quicktodo"
-version = "1.8.5"
+version = "1.8.6"
 dependencies = [
  "chrono",
+ "flate2",
  "regex",
  "reqwest 0.12.28",
  "serde",

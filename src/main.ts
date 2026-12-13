@@ -420,10 +420,11 @@ function setupPeriodicSync() {
   const rawSecs = state.settings.webdav.syncIntervalSecs;
   if (rawSecs === 0) return;
   const secs = Math.max(60, rawSecs || 900);
+  const intervalMs = Math.min(secs * 1000, 2_000_000_000);
   periodicSyncTimer = window.setInterval(() => {
     if (document.hidden) return;
     void triggerSync(true);
-  }, secs * 1000);
+  }, intervalMs);
 }
 
 function syncAndroidAlarms() {
@@ -751,16 +752,23 @@ function captureCurrentSettingsTabIntoDraft() {
     const user = document.getElementById("wd-user") as HTMLInputElement | null;
     const pass = document.getElementById("wd-pass") as HTMLInputElement | null;
     const auto = document.getElementById("wd-autosync") as HTMLInputElement | null;
-    const interval = document.getElementById("wd-interval") as HTMLSelectElement | null;
+    const intervalMins = document.getElementById("wd-interval-mins") as HTMLInputElement | null;
     if (en) d.webdav.enabled = en.checked;
     if (url) d.webdav.serverUrl = url.value.trim();
     if (dir) d.webdav.remoteDir = dir.value.trim() || "QuickTodo";
     if (user) d.webdav.username = user.value.trim();
     if (pass) d.webdav.password = pass.value;
     if (auto) d.webdav.autoSync = auto.checked;
-    if (interval) {
-      const parsed = Number(interval.value);
-      d.webdav.syncIntervalSecs = Number.isFinite(parsed) && parsed >= 0 ? parsed : 900;
+    if (intervalMins) {
+      const rawStr = intervalMins.value.trim();
+      const mins = rawStr === "" ? 0 : Math.floor(Number(rawStr));
+      if (Number.isFinite(mins) && mins <= 0) {
+        d.webdav.syncIntervalSecs = 0;
+      } else if (Number.isFinite(mins)) {
+        d.webdav.syncIntervalSecs = Math.min(mins, 10080) * 60;
+      } else {
+        d.webdav.syncIntervalSecs = 900;
+      }
     }
   }
 }
@@ -2605,20 +2613,28 @@ function renderSettingsModal(): string {
           )}" />
         </div>
         <label class="switch-row">
-          <span>修改后自动同步并定时拉取</span>
+          <span>修改后自动同步</span>
           <input type="checkbox" id="wd-autosync" ${w.autoSync ? "checked" : ""} />
         </label>
         <div class="field">
-          <label>定时检查间隔（已启用轻量变更检测，无改动不上传）</label>
-          <select class="select" id="wd-interval">
-            <option value="300" ${w.syncIntervalSecs === 300 ? "selected" : ""}>每 5 分钟</option>
-            <option value="900" ${
-              ![0, 300, 1800, 3600].includes(w.syncIntervalSecs) ? "selected" : ""
-            }>每 15 分钟（推荐）</option>
-            <option value="1800" ${w.syncIntervalSecs === 1800 ? "selected" : ""}>每 30 分钟</option>
-            <option value="3600" ${w.syncIntervalSecs === 3600 ? "selected" : ""}>每 60 分钟</option>
-            <option value="0" ${w.syncIntervalSecs === 0 ? "selected" : ""}>仅修改 / 切回窗口时同步（最省流量）</option>
-          </select>
+          <label>定时检查间隔（分钟；填 0 关闭定时检查，填 1440 为每天一次）</label>
+          <input
+            class="input"
+            type="number"
+            id="wd-interval-mins"
+            min="0"
+            max="10080"
+            step="1"
+            value="${w.syncIntervalSecs === 0 ? 0 : Math.max(1, Math.round((w.syncIntervalSecs || 900) / 60))}"
+            placeholder="0 表示关闭定时检查"
+          />
+          <div class="row-wrap" style="margin-top:6px">
+            <button type="button" class="btn sm" data-wd-preset-mins="0">关闭定时 (0)</button>
+            <button type="button" class="btn sm" data-wd-preset-mins="15">15 分钟</button>
+            <button type="button" class="btn sm" data-wd-preset-mins="60">1 小时</button>
+            <button type="button" class="btn sm" data-wd-preset-mins="1440">每天一次 (1440)</button>
+          </div>
+          <div class="hint" style="margin-top:4px">已启用轻量指纹探测，无改动时不会上传文件。</div>
         </div>
       </div>
       <div class="row-wrap">
@@ -2669,7 +2685,7 @@ function renderSettingsModal(): string {
           ${bodyHtml}
         </div>
         <div class="modal-footer">
-          <span class="hint">QuickTodo v1.8.5</span>
+          <span class="hint">QuickTodo v1.8.6</span>
           <div class="row-wrap">
             <button class="btn" id="settings-cancel-btn">取消</button>
             <button class="btn primary" id="settings-save-btn">保存设置</button>
@@ -5541,6 +5557,21 @@ function bindEvents() {
         if (en) en.checked = true;
       });
 
+    document
+      .querySelectorAll<HTMLButtonElement>("[data-wd-preset-mins]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const mins = btn.dataset.wdPresetMins ?? "0";
+          const input = document.getElementById(
+            "wd-interval-mins"
+          ) as HTMLInputElement | null;
+          if (input) {
+            input.value = mins;
+            captureCurrentSettingsTabIntoDraft();
+          }
+        });
+      });
+
     const readSettingsForm = (): AppSettings => {
       captureCurrentSettingsTabIntoDraft();
       const d = state.settingsDraft ?? state.settings;
@@ -5948,11 +5979,14 @@ document.addEventListener("visibilitychange", () => {
       void drainAndroidPendingCheckins();
       if (state.showSettings) render();
     }
+    const rawSecs = state.settings.webdav.syncIntervalSecs;
+    const minVisibleGapMs = Math.max(60, rawSecs || 900) * 1000;
     if (
       state.settings.webdav.enabled &&
       state.settings.webdav.autoSync &&
+      rawSecs > 0 &&
       !state.syncing &&
-      Date.now() - lastSyncCompletedAtMs >= 60_000
+      Date.now() - lastSyncCompletedAtMs >= minVisibleGapMs
     ) {
       void triggerSync(true);
     }

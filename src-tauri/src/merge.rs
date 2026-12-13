@@ -30,18 +30,22 @@ fn med_rule_needs_anchor(rule: &str) -> bool {
     parse_every_n_days(rule).is_some() || matches!(rule, "weekly" | "monthly")
 }
 
+/// Compares two slices of active (non-deleted) TodoItems ignoring vector order.
+pub fn items_business_equal(a: &[TodoItem], b: &[TodoItem]) -> bool {
+    let mut a_items: Vec<&TodoItem> = a.iter().filter(|i| !i.is_deleted).collect();
+    let mut b_items: Vec<&TodoItem> = b.iter().filter(|i| !i.is_deleted).collect();
+    if a_items.len() != b_items.len() {
+        return false;
+    }
+    a_items.sort_by(|x, y| x.id.cmp(&y.id));
+    b_items.sort_by(|x, y| x.id.cmp(&y.id));
+    a_items == b_items
+}
+
 /// Compares two stores by their effective business content (active items + medications),
 /// ignoring transport/metadata timestamps (`last_modified`, `last_md_hash`) and vector ordering.
 pub fn stores_business_equal(a: &TodoStoreData, b: &TodoStoreData) -> bool {
-    let mut a_items: Vec<&TodoItem> = a.items.iter().filter(|i| !i.is_deleted).collect();
-    let mut b_items: Vec<&TodoItem> = b.items.iter().filter(|i| !i.is_deleted).collect();
-    if a_items.len() != b_items.len() || a.medications.len() != b.medications.len() {
-        return false;
-    }
-
-    a_items.sort_by(|x, y| x.id.cmp(&y.id));
-    b_items.sort_by(|x, y| x.id.cmp(&y.id));
-    if a_items != b_items {
+    if !items_business_equal(&a.items, &b.items) || a.medications.len() != b.medications.len() {
         return false;
     }
 

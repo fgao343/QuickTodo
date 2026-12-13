@@ -34,6 +34,8 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -43,6 +45,8 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 import kotlin.math.PI
 import kotlin.math.asin
 import kotlin.math.exp
@@ -1556,8 +1560,19 @@ object ReminderAlarmHelper {
         getConn.disconnect()
         return false
       }
-      val bodyText = getConn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+      val rawBytes = getConn.inputStream.use { it.readBytes() }
       getConn.disconnect()
+      if (rawBytes.isEmpty()) return false
+      val isGzip = rawBytes.size >= 2 &&
+        rawBytes[0] == 0x1F.toByte() &&
+        rawBytes[1] == 0x8B.toByte()
+      val bodyText = if (isGzip) {
+        GZIPInputStream(ByteArrayInputStream(rawBytes)).bufferedReader(Charsets.UTF_8).use {
+          it.readText()
+        }
+      } else {
+        String(rawBytes, Charsets.UTF_8)
+      }
       if (bodyText.isBlank()) return false
 
       val root = JSONObject(bodyText)
@@ -1588,7 +1603,12 @@ object ReminderAlarmHelper {
       }
       root.put("lastModified", isoFmt.format(Date()))
 
-      val putBytes = root.toString(2).toByteArray(Charsets.UTF_8)
+      val putBytes = ByteArrayOutputStream().use { bos ->
+        GZIPOutputStream(bos).use { gz ->
+          gz.write(root.toString().toByteArray(Charsets.UTF_8))
+        }
+        bos.toByteArray()
+      }
       val putConn = (URL(jsonUrl).openConnection() as HttpURLConnection).apply {
         requestMethod = "PUT"
         connectTimeout = 8000
@@ -1597,7 +1617,7 @@ object ReminderAlarmHelper {
         instanceFollowRedirects = true
         setRequestProperty("Authorization", authHeader)
         setRequestProperty("User-Agent", "QuickTodo/${BuildConfig.VERSION_NAME}")
-        setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        setRequestProperty("Content-Type", "application/gzip")
         setFixedLengthStreamingMode(putBytes.size)
       }
       putConn.outputStream.use { it.write(putBytes) }

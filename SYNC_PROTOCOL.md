@@ -1,22 +1,24 @@
-# QuickTodo 跨端同步协议规范 (`v1.8.5`)
+# QuickTodo 跨端同步协议规范 (`v1.8.6`)
 
-Windows 与 Android 客户端共用完全一致的数据结构与 **三方合并（Three-Way Merge）** 算法，通过 WebDAV 同步，云端 `todos.json` **只保留当前真实存在的待办与吃药计划，彻底不包含 `tombstones` 或已删除残留**。
+Windows 与 Android 客户端共用完全一致的数据结构与 **三方合并（Three-Way Merge）** 算法，通过 WebDAV 同步，云端数据**按冷热拆分并透明 GZip 压缩，只保留当前真实存在的待办与吃药计划，彻底不包含 `tombstones` 或已删除残留**。
 
-## 1. 云端同步文件（WebDAV 远程目录）
+## 1. 云端同步文件（WebDAV 远程目录，透明 GZip 压缩）
 
-1. `todos.json`：纯净的当前数据（UTF-8），包含：
-   - `items`：当前真实普通待办列表（无 `tombstones`，无 `isDeleted`；`repeatRule` 支持 `daily / weekdays / weekly / monthly / every:<N>`）。
+1. `todos.json`（热数据，紧凑 JSON + GZip）：
+   - `items`：当前**未完成**的活跃普通待办（无 `tombstones`，无 `isDeleted`；`repeatRule` 支持 `daily / weekdays / weekly / monthly / every:<N>`）。
    - `medications`：当前吃药计划列表（含每种药的 `dailyTimes`、`dosage`、`repeatRule`（含 `every:<N>`）、可选 `startDate`（`YYYY-MM-DD` 周期锚点）、`enabled` 及最近 90 天按日/按时段 `checkins` 打卡记录；为空时不序列化）。
-2. `todos.md`：人类可读的 Markdown 清单（UTF-8）：
-   - 若存在吃药计划，会在顶部导出只读概览段 `## 💊 每日吃药`（使用 `- 💊 ...` 格式，周期导出为 `🔁每N天` 并附注起始日，避免外部编辑时被误识别为普通待办）。
-   - 普通待办部分（`- [ ]` / `- [x]`）支持外部直接编辑并在同步时自动双向合并（支持 `🔁每N天` / `🔁隔天` 解析）。
+2. `completed.json`（冷数据归档，紧凑 JSON + GZip）：
+   - `items`：所有**已完成**的普通待办。平时新建/编辑活跃待办或吃药打卡时，冷归档未变更则完全跳过下载与上传。
+3. **透明兼容**：读取时按前两字节魔数（`0x1F 0x8B`）自动识别 GZip 或旧版明文 JSON；从旧版升级首次同步时自动把已完成项拆分迁移到 `completed.json`。
+4. **`todos.md` 仅本地导出**：不再上传或下载云端 `todos.md`，避免同一份正文重复消耗流量（本地仍照常导出 `todos.md` 供预览查阅）。
 
 ## 2. 仅本地保留的文件（绝不上传云端）
 
-1. `last_synced.json`：记录上次成功同步时的完整基准快照（`base`，含 `items` 与 `medications`），用于下一次三方合并准确区分「某端删除」与「另一端新建」。
-2. `sync_state.json`：记录上次同步目录与云端 `todos.json` / `todos.md` 的远程元数据指纹（`ETag` / `Last-Modified` / `Content-Length`），用于轻量变更探测、避免无改动空转消耗 WebDAV 流量。
-3. `trash.json`：本地「最近删除」回收站，保留最近 30 天已删除的普通待办，供用户单条恢复或一键清空。
-4. `settings.json`：本机外观、快捷键与 WebDAV 凭据配置。
+1. `last_synced.json`：记录上次成功同步时的完整基准快照（`base`，含全部 `items` 与 `medications`），用于下一次三方合并准确区分「某端删除」与「另一端新建」。
+2. `sync_state.json`：记录上次同步目录与云端热/冷文件（`todos.json` / `completed.json`）的远程元数据指纹（`ETag` / `Last-Modified` / `Content-Length`），用于轻量变更探测、避免无改动空转消耗 WebDAV 流量。
+3. `todos.md`：本地自动导出的可读 Markdown 清单（含 `## 💊 每日吃药` 概览段与待办清单）。
+4. `trash.json`：本地「最近删除」回收站，保留最近 30 天已删除的普通待办，供用户单条恢复或一键清空。
+5. `settings.json`：本机外观、快捷键与 WebDAV 凭据配置。
 
 ## 3. 三方合并规则（`base` / `local` / `remote`）
 
@@ -36,12 +38,13 @@ Windows 与 Android 客户端共用完全一致的数据结构与 **三方合并
   - 若某时段在 `base` 中已打卡，但其中一端主动撤销打卡 → 采纳撤销。
 - 合并完成后自动清理超过 **90 天** 的历史打卡记录。
 
-### 3.3 轻量低流量探测与无差异跳过上传
-为避免坚果云等免费 WebDAV 账号因频繁空转耗尽月度上传/下载流量，同步流程采用两阶段低流量优化：
-1. **轻量探测（`PROPFIND Depth:1`，约 1 KB）**：同步前先探测目标目录中 `todos.json` 与 `todos.md` 的 `getetag / getlastmodified / getcontentlength` 指纹（不支持 `PROPFIND` 时自动回退到 `HEAD` / 常规 `GET`）。若本地自 `last_synced.json` 后无业务变更且云端两文件指纹均未变化，直接快速返回「已是最新，无需同步」（0 文件下载、0 上传）。
-2. **按需下载与跳过无意义上传**：远程某文件指纹未变时跳过对应下载；三方合并后若业务内容与云端完全一致且 Markdown 哈希匹配，直接跳过 `PUT` 并保留云端元数据，绝不因刷新 `lastModified` 反复覆写云端文件。
-3. **节流轮询策略**：默认定时检查间隔为 **15 分钟**（支持在设置中调整为 5/15/30/60 分钟或仅修改/切回窗口时同步），桌面端窗口隐藏在托盘期间自动跳过定时轮询，切回前台（距上次同步 ≥ 60 秒）时自动执行一次轻量探测。
+### 3.3 轻量低流量探测、冷热分片与无差异跳过上传
+为避免坚果云等免费 WebDAV 账号因频繁空转或重复传输耗尽月度流量，同步流程采用以下优化：
+1. **轻量探测（`PROPFIND Depth:1`，约 1 KB）**：同步前先探测目标目录中热文件 `todos.json` 与冷归档 `completed.json` 的 `getetag / getlastmodified / getcontentlength` 指纹（不支持 `PROPFIND` 时自动回退到 `HEAD` / 常规 `GET`）。若双端热冷数据均无变化，直接快速返回「已是最新，无需同步」（0 文件下载、0 上传）。
+2. **冷热分片独立同步 + GZip 压缩**：热/冷两个文件独立判断是否需要下载与上传——平时编辑未完成待办或吃药打卡时，冷归档 `completed.json` **0 下载、0 上传**；合并后若某分片与云端完全一致且已是 GZip 格式，直接跳过 `PUT`。
+3. **节流轮询策略**：默认定时检查间隔为 **15 分钟**，支持在设置中自定义输入任意分钟数（`0` 表示关闭定时检查、仅修改或手动时同步，`1440` 为每天一次，上限 7 天 `10080` 分钟）及快捷填充；桌面端窗口隐藏在托盘期间自动跳过定时轮询，切回前台时仅在开启定时检查且距上次同步达到设定的检查间隔后才执行一次轻量探测。
+4. **切换云端地址防误删保护**：当检测到 WebDAV 服务器地址或远程目录路径与 `sync_state.json` 记录的旧目标不一致时，本次同步自动忽略旧云端遗留的 `last_synced.json`（按无 `base` 并集合并），避免新地址中已存在的旧文件误删本地数据。
 
 ### 3.4 基准刷新与并发防丢保护
-合并结果写回云端 `todos.json` 和 `todos.md` 成功后，立即将**实际已上传云端的快照**刷新到本地 `last_synced.json`。若在 WebDAV 网络请求进行期间本机又发生了新的打卡或编辑，本地回写前会以同步前快照为 `base` 自动再次三方合并保留并发变更，并由前端排队自动补发一次同步（避免并发打卡被在途同步覆盖或丢弃）。
-- **Android 通知栏/锁屏后台直传**：手机端在通知栏或锁屏页直接点击吃药打卡时，即使 App 未打开，原生后台线程也会直接通过 WebDAV 更新云端 `todos.json` 的 `checkins`（保持 `lastMdHash` 不变，避免误触发 Markdown 外部编辑判定），确保 PC 端随时同步即可立刻核销打卡状态。
+合并结果写回云端成功后，立即将**实际已同步的完整快照**刷新到本地 `last_synced.json`，并刷新 `sync_state.json` 的远程指纹。若在 WebDAV 网络请求进行期间本机又发生了新的打卡或编辑，本地回写前会以同步前快照为 `base` 自动再次三方合并保留并发变更，并由前端排队自动补发一次同步（避免并发打卡被在途同步覆盖或丢弃）。
+- **Android 通知栏/锁屏后台直传**：手机端在通知栏或锁屏页直接点击吃药打卡时，即使 App 未打开，原生后台线程也会直接通过 WebDAV 读写云端热文件 `todos.json`（自动识别 GZip / 明文读取，GZip 压缩写回），仅更新 `medications` 的 `checkins` 而不触碰 `completed.json`，确保 PC 端随时同步即可立刻核销打卡状态。

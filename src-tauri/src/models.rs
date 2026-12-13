@@ -404,6 +404,15 @@ fn default_sync_interval() -> u64 {
     900
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletedArchiveData {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub items: Vec<TodoItem>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WebDavSyncState {
@@ -412,6 +421,8 @@ pub struct WebDavSyncState {
     #[serde(default)]
     pub json_fingerprint: Option<String>,
     #[serde(default)]
+    pub completed_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub md_fingerprint: Option<String>,
 }
 

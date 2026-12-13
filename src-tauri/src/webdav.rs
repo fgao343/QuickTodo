@@ -1,8 +1,15 @@
-use crate::markdown::{export_markdown, merge_external_markdown, sha256_hex};
-use crate::merge::{stores_business_equal, strip_deleted, three_way_merge};
-use crate::models::{now_utc_iso, SyncResult, TodoStoreData, WebDavConfig, WebDavSyncState};
+use crate::merge::{items_business_equal, stores_business_equal, strip_deleted, three_way_merge};
+use crate::models::{
+    now_utc_iso, parse_utc, CompletedArchiveData, SyncResult, TodoItem, TodoStoreData,
+    WebDavConfig, WebDavSyncState,
+};
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use regex::Regex;
 use reqwest::{Client, Method, StatusCode};
+use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -19,8 +26,8 @@ pub struct SyncOutcome {
 enum RemoteDirProbe {
     DirMissing,
     Listed {
-        json_fp: Option<String>,
-        md_fp: Option<String>,
+        hot_fp: Option<String>,
+        cold_fp: Option<String>,
     },
     Unsupported,
 }
@@ -28,7 +35,7 @@ enum RemoteDirProbe {
 fn build_client() -> Result<Client, String> {
     Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent("QuickTodo/1.8.5")
+        .user_agent("QuickTodo/1.8.6")
         .build()
         .map_err(|e| format!("初始化网络客户端失败: {}", e))
 }
@@ -68,6 +75,35 @@ fn format_http_error(status: StatusCode, action: &str) -> String {
         }
         _ => format!("{}失败 (HTTP {})", action, status.as_u16()),
     }
+}
+
+fn is_gzip_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B
+}
+
+fn decode_maybe_gzip(bytes: &[u8]) -> Result<(String, bool), String> {
+    if is_gzip_bytes(bytes) {
+        let mut decoder = GzDecoder::new(bytes);
+        let mut out = String::new();
+        decoder
+            .read_to_string(&mut out)
+            .map_err(|e| format!("解压远程 gzip 数据失败: {}", e))?;
+        Ok((out, true))
+    } else {
+        let text = String::from_utf8(bytes.to_vec())
+            .map_err(|e| format!("远程文件 UTF-8 编码异常: {}", e))?;
+        Ok((text, false))
+    }
+}
+
+fn encode_gzip(text: &str) -> Result<Vec<u8>, String> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(text.as_bytes())
+        .map_err(|e| format!("压缩同步数据失败: {}", e))?;
+    encoder
+        .finish()
+        .map_err(|e| format!("完成压缩同步数据失败: {}", e))
 }
 
 fn clean_xml_text(raw: &str) -> String {
@@ -124,8 +160,8 @@ fn parse_propfind_listing(xml: &str) -> (Option<String>, Option<String>) {
             .expect("valid propfind response regex")
     });
 
-    let mut json_fp: Option<String> = None;
-    let mut md_fp: Option<String> = None;
+    let mut hot_fp: Option<String> = None;
+    let mut cold_fp: Option<String> = None;
 
     for cap in re.captures_iter(xml) {
         let Some(block) = cap.get(1).map(|m| m.as_str()) else {
@@ -136,7 +172,7 @@ fn parse_propfind_listing(xml: &str) -> (Option<String>, Option<String>) {
         };
         let clean_href = href.trim_end_matches('/');
         let file_name = clean_href.rsplit('/').next().unwrap_or(clean_href);
-        if file_name != "todos.json" && file_name != "todos.md" {
+        if file_name != "todos.json" && file_name != "completed.json" {
             continue;
         }
 
@@ -148,13 +184,78 @@ fn parse_propfind_listing(xml: &str) -> (Option<String>, Option<String>) {
         .unwrap_or_else(|| "exists".to_string());
 
         if file_name == "todos.json" {
-            json_fp = Some(fp);
+            hot_fp = Some(fp);
         } else {
-            md_fp = Some(fp);
+            cold_fp = Some(fp);
         }
     }
 
-    (json_fp, md_fp)
+    (hot_fp, cold_fp)
+}
+
+/// Splits a full store into:
+/// - Hot payload: active (incomplete) todos + all medications (`todos.json`)
+/// - Cold payload: completed todos (`completed.json`)
+fn split_hot_cold(store: &TodoStoreData) -> (TodoStoreData, Vec<TodoItem>) {
+    let mut active_items: Vec<TodoItem> = Vec::new();
+    let mut completed_items: Vec<TodoItem> = Vec::new();
+    for item in &store.items {
+        if item.is_deleted {
+            continue;
+        }
+        if item.is_completed {
+            completed_items.push(item.clone());
+        } else {
+            active_items.push(item.clone());
+        }
+    }
+
+    let hot = TodoStoreData {
+        schema_version: store.schema_version,
+        last_modified: store.last_modified.clone(),
+        last_md_hash: store.last_md_hash.clone(),
+        items: active_items,
+        medications: store.medications.clone(),
+    };
+    (hot, completed_items)
+}
+
+fn ts_newer(a: &str, b: &str) -> bool {
+    match (parse_utc(a), parse_utc(b)) {
+        (Some(da), Some(db)) => da > db,
+        _ => a > b,
+    }
+}
+
+/// Recombines remote hot (`todos.json`) and cold (`completed.json`) into one unified store
+/// for standard three-way merge. Deduplicates any ID present in both files by newer `updated_at`.
+fn combine_hot_cold(
+    hot: Option<TodoStoreData>,
+    cold: Vec<TodoItem>,
+) -> Option<TodoStoreData> {
+    if hot.is_none() && cold.is_empty() {
+        return None;
+    }
+
+    let mut base = hot.unwrap_or_default();
+    if cold.is_empty() {
+        return Some(base);
+    }
+
+    let mut by_id: HashMap<String, TodoItem> = HashMap::with_capacity(base.items.len() + cold.len());
+    for item in base.items.drain(..) {
+        by_id.insert(item.id.clone(), item);
+    }
+    for item in cold {
+        match by_id.get(&item.id) {
+            Some(existing) if !ts_newer(&item.updated_at, &existing.updated_at) => {}
+            _ => {
+                by_id.insert(item.id.clone(), item);
+            }
+        }
+    }
+    base.items = by_id.into_values().collect();
+    Some(base)
 }
 
 async fn probe_remote_dir(
@@ -189,8 +290,8 @@ async fn probe_remote_dir(
             .text()
             .await
             .map_err(|e| format!("读取远程目录信息失败: {}", e))?;
-        let (json_fp, md_fp) = parse_propfind_listing(&xml);
-        return Ok(RemoteDirProbe::Listed { json_fp, md_fp });
+        let (hot_fp, cold_fp) = parse_propfind_listing(&xml);
+        return Ok(RemoteDirProbe::Listed { hot_fp, cold_fp });
     }
 
     Ok(RemoteDirProbe::Unsupported)
@@ -269,11 +370,11 @@ async fn ensure_remote_dir(client: &Client, cfg: &WebDavConfig) -> Result<String
     Ok(current)
 }
 
-async fn get_remote_text(
+async fn get_remote_payload(
     client: &Client,
     cfg: &WebDavConfig,
     url: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, bool)>, String> {
     let resp = client
         .get(url)
         .basic_auth(&cfg.username, Some(&cfg.password))
@@ -288,25 +389,29 @@ async fn get_remote_text(
         return Err(format_http_error(resp.status(), "下载远程文件"));
     }
 
-    let text = resp
-        .text()
+    let bytes = resp
+        .bytes()
         .await
         .map_err(|e| format!("读取远程内容失败: {}", e))?;
-    Ok(Some(text))
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let decoded = decode_maybe_gzip(&bytes)?;
+    Ok(Some(decoded))
 }
 
-async fn put_remote_text(
+async fn put_remote_gzip(
     client: &Client,
     cfg: &WebDavConfig,
     url: &str,
-    content_type: &str,
-    body: String,
+    json_text: &str,
 ) -> Result<(), String> {
+    let compressed = encode_gzip(json_text)?;
     let resp = client
         .put(url)
         .basic_auth(&cfg.username, Some(&cfg.password))
-        .header("Content-Type", content_type)
-        .body(body)
+        .header("Content-Type", "application/gzip")
+        .body(compressed)
         .send()
         .await
         .map_err(|e| format!("上传远程文件失败: {}", e))?;
@@ -359,6 +464,22 @@ pub async fn test_connection(cfg: &WebDavConfig) -> Result<String, String> {
     Ok(format!("连接成功！同步目录已就绪：{}", target))
 }
 
+/// Ignores the stale local merge base (`last_synced.json`) when the user switches
+/// to a different WebDAV server URL or remote directory, preventing an existing
+/// remote file at the new target from falsely deleting local items.
+fn resolve_effective_base<'a>(
+    base: Option<&'a TodoStoreData>,
+    prev_sync_state: Option<&WebDavSyncState>,
+    dir_url: &str,
+) -> Option<&'a TodoStoreData> {
+    if let Some(prev) = prev_sync_state {
+        if !prev.dir_url.is_empty() && prev.dir_url != dir_url {
+            return None;
+        }
+    }
+    base
+}
+
 pub async fn sync_with_webdav(
     base: Option<&TodoStoreData>,
     local: &TodoStoreData,
@@ -372,57 +493,79 @@ pub async fn sync_with_webdav(
     let client = build_client()?;
     let base_url = normalize_base(&cfg.server_url)?;
     let dir_url = join_remote_dir(&base_url, &cfg.remote_dir);
-    let json_url = format!("{}/todos.json", dir_url);
-    let md_url = format!("{}/todos.md", dir_url);
+    let hot_url = format!("{}/todos.json", dir_url);
+    let cold_url = format!("{}/completed.json", dir_url);
 
-    // 1. Lightweight PROPFIND Depth:1 (~1 KB) to check dir existence & file fingerprints
+    // 1. Lightweight PROPFIND Depth:1 (~1 KB) to check dir existence & hot/cold fingerprints
     let probe = probe_remote_dir(&client, cfg, &dir_url).await?;
-    let (listing_known, mut remote_json_fp, mut remote_md_fp) = match probe {
+    let (listing_known, mut remote_hot_fp, mut remote_cold_fp) = match probe {
         RemoteDirProbe::DirMissing => {
             ensure_remote_dir(&client, cfg).await?;
             (true, None, None)
         }
-        RemoteDirProbe::Listed { json_fp, md_fp } => (true, json_fp, md_fp),
+        RemoteDirProbe::Listed { hot_fp, cold_fp } => (true, hot_fp, cold_fp),
         RemoteDirProbe::Unsupported => {
             ensure_remote_dir(&client, cfg).await?;
-            let j = head_file_fingerprint(&client, cfg, &json_url).await;
-            let m = head_file_fingerprint(&client, cfg, &md_url).await;
-            match (j, m) {
-                (Some(jfp), Some(mfp)) => (true, jfp, mfp),
+            let h = head_file_fingerprint(&client, cfg, &hot_url).await;
+            let c = head_file_fingerprint(&client, cfg, &cold_url).await;
+            match (h, c) {
+                (Some(hfp), Some(cfp)) => (true, hfp, cfp),
                 _ => (false, None, None),
             }
         }
     };
 
+    let effective_base = resolve_effective_base(base, prev_sync_state, &dir_url);
+    let base_split = effective_base.map(split_hot_cold);
+    let (local_hot, local_cold) = split_hot_cold(local);
+
     let prev_matches_dir = prev_sync_state
         .map(|s| s.dir_url == dir_url)
         .unwrap_or(false);
-    let prev_json_fp = if prev_matches_dir {
+    let prev_hot_fp = if prev_matches_dir {
         prev_sync_state.and_then(|s| s.json_fingerprint.as_deref())
     } else {
         None
     };
-    let prev_md_fp = if prev_matches_dir {
-        prev_sync_state.and_then(|s| s.md_fingerprint.as_deref())
+    let prev_cold_fp = if prev_matches_dir {
+        prev_sync_state.and_then(|s| s.completed_fingerprint.as_deref())
     } else {
         None
     };
 
-    let remote_json_unchanged = remote_json_fp
+    let remote_hot_unchanged = remote_hot_fp
         .as_deref()
-        .map(|fp| fp != "exists" && prev_json_fp == Some(fp))
-        .unwrap_or(false);
-    let remote_md_unchanged = remote_md_fp
-        .as_deref()
-        .map(|fp| fp != "exists" && prev_md_fp == Some(fp))
+        .map(|fp| fp != "exists" && prev_hot_fp == Some(fp))
         .unwrap_or(false);
 
-    let local_unchanged = base
-        .map(|b| stores_business_equal(b, local))
+    let remote_cold_unchanged = match remote_cold_fp.as_deref() {
+        Some(fp) => fp != "exists" && prev_cold_fp == Some(fp),
+        None => {
+            listing_known
+                && prev_matches_dir
+                && prev_cold_fp.is_none()
+                && base_split
+                    .as_ref()
+                    .map(|(_, bc)| bc.is_empty())
+                    .unwrap_or(false)
+        }
+    };
+
+    let hot_local_unchanged = base_split
+        .as_ref()
+        .map(|(bh, _)| stores_business_equal(bh, &local_hot))
+        .unwrap_or(false);
+    let cold_local_unchanged = base_split
+        .as_ref()
+        .map(|(_, bc)| items_business_equal(bc, &local_cold))
         .unwrap_or(false);
 
-    // 2. Fast-path: neither local nor remote changed since last sync -> 0 file GET, 0 PUT
-    if local_unchanged && remote_json_unchanged && remote_md_unchanged {
+    // 2. Fast-path: neither hot nor cold changed on either side -> 0 file GET, 0 PUT
+    if hot_local_unchanged
+        && cold_local_unchanged
+        && remote_hot_unchanged
+        && remote_cold_unchanged
+    {
         let active_count = local.items.iter().filter(|i| !i.is_deleted).count();
         let suffix = format_counts_suffix(local);
         let result = SyncResult {
@@ -434,8 +577,9 @@ pub async fn sync_with_webdav(
         };
         let next_state = WebDavSyncState {
             dir_url,
-            json_fingerprint: remote_json_fp,
-            md_fingerprint: remote_md_fp,
+            json_fingerprint: remote_hot_fp,
+            completed_fingerprint: remote_cold_fp,
+            md_fingerprint: None,
         };
         return Ok(SyncOutcome {
             store: local.clone(),
@@ -445,90 +589,94 @@ pub async fn sync_with_webdav(
         });
     }
 
-    // 3. Conditional GET: reuse local base if remote todos.json fingerprint is unchanged;
-    //    skip downloading todos.md if remote todos.md fingerprint is unchanged.
-    let remote_store: Option<TodoStoreData> = if listing_known && remote_json_fp.is_none() {
+    // 3. Independent Conditional GET for Hot (`todos.json`) and Cold (`completed.json`)
+    let mut remote_hot_was_gzip = true;
+    let mut remote_hot_had_completed = false;
+    let remote_hot: Option<TodoStoreData> = if listing_known && remote_hot_fp.is_none() {
+        remote_hot_was_gzip = false;
         None
-    } else if remote_json_unchanged && base.is_some() {
-        base.cloned()
+    } else if remote_hot_unchanged && base_split.is_some() {
+        base_split.as_ref().map(|(bh, _)| bh.clone())
     } else {
-        match get_remote_text(&client, cfg, &json_url).await? {
-            Some(raw) if !raw.trim().is_empty() => Some(
-                serde_json::from_str::<TodoStoreData>(&raw)
-                    .map_err(|e| format!("远程 todos.json 格式异常: {}", e))?,
-            ),
-            _ => None,
-        }
-    };
-
-    let remote_md_raw: Option<String> = if listing_known && remote_md_fp.is_none() {
-        None
-    } else if remote_md_unchanged {
-        None
-    } else {
-        get_remote_text(&client, cfg, &md_url).await?
-    };
-
-    let remote_last_md_hash = remote_store
-        .as_ref()
-        .and_then(|s| s.last_md_hash.clone());
-
-    let mut merged = match &remote_store {
-        Some(remote) => three_way_merge(base, local, remote),
-        None => local.clone(),
-    };
-
-    // Detect if remote todos.md was edited by a third-party app
-    let mut markdown_imported = false;
-    if let Some(ref md_text) = remote_md_raw {
-        let remote_md_hash = sha256_hex(md_text);
-        let matches_local = local
-            .last_md_hash
-            .as_deref()
-            .map(|h| h == remote_md_hash)
-            .unwrap_or(false);
-        let matches_remote = remote_last_md_hash
-            .as_deref()
-            .map(|h| h == remote_md_hash)
-            .unwrap_or(false);
-
-        if !matches_local && !matches_remote {
-            if merge_external_markdown(&mut merged, md_text) {
-                markdown_imported = true;
+        match get_remote_payload(&client, cfg, &hot_url).await? {
+            Some((raw, was_gz)) if !raw.trim().is_empty() => {
+                remote_hot_was_gzip = was_gz;
+                let parsed = serde_json::from_str::<TodoStoreData>(&raw)
+                    .map_err(|e| format!("远程 todos.json 格式异常: {}", e))?;
+                remote_hot_had_completed = parsed.items.iter().any(|i| i.is_completed);
+                Some(parsed)
+            }
+            _ => {
+                remote_hot_was_gzip = false;
+                None
             }
         }
-    }
+    };
 
+    let mut remote_cold_was_gzip = true;
+    let mut remote_cold_existed = remote_cold_fp.is_some();
+    let remote_cold: Vec<TodoItem> = if listing_known && remote_cold_fp.is_none() {
+        remote_cold_existed = false;
+        remote_cold_was_gzip = false;
+        Vec::new()
+    } else if remote_cold_unchanged && base_split.is_some() {
+        base_split
+            .as_ref()
+            .map(|(_, bc)| bc.clone())
+            .unwrap_or_default()
+    } else {
+        match get_remote_payload(&client, cfg, &cold_url).await? {
+            Some((raw, was_gz)) if !raw.trim().is_empty() => {
+                remote_cold_existed = true;
+                remote_cold_was_gzip = was_gz;
+                let parsed = serde_json::from_str::<CompletedArchiveData>(&raw)
+                    .map_err(|e| format!("远程 completed.json 格式异常: {}", e))?;
+                parsed.items
+            }
+            _ => {
+                remote_cold_existed = false;
+                remote_cold_was_gzip = false;
+                Vec::new()
+            }
+        }
+    };
+
+    let remote_store = combine_hot_cold(remote_hot.clone(), remote_cold.clone());
+
+    let mut merged = match &remote_store {
+        Some(remote) => three_way_merge(effective_base, local, remote),
+        None => local.clone(),
+    };
     strip_deleted(&mut merged);
-    let fresh_md = export_markdown(&merged.items, &merged.medications);
-    let fresh_hash = sha256_hex(&fresh_md);
 
-    // 4. Skip PUT if remote already has identical business content & matching Markdown
-    let remote_has_clean_json = remote_store
+    let (mut merged_hot, merged_cold) = split_hot_cold(&merged);
+
+    // 4. Independent No-op PUT detection for Hot and Cold
+    let remote_hot_clean_and_same = remote_hot
         .as_ref()
-        .map(|r| {
-            !r.items.iter().any(|i| i.is_deleted)
-                && stores_business_equal(&merged, r)
-                && r.last_md_hash.as_deref() == Some(fresh_hash.as_str())
+        .map(|rh| {
+            remote_hot_was_gzip
+                && !remote_hot_had_completed
+                && !rh.items.iter().any(|i| i.is_deleted)
+                && stores_business_equal(&merged_hot, rh)
         })
         .unwrap_or(false);
 
-    let remote_md_exists = remote_md_fp.is_some() || remote_md_raw.is_some();
-    let remote_md_matches = remote_md_exists
-        && !markdown_imported
-        && match remote_md_raw.as_deref() {
-            Some(md_text) => sha256_hex(md_text) == fresh_hash,
-            None => remote_md_unchanged && remote_has_clean_json,
-        };
+    let remote_cold_clean_and_same = if merged_cold.is_empty() {
+        !remote_cold_existed || (remote_cold_was_gzip && remote_cold.is_empty())
+    } else {
+        remote_cold_existed
+            && remote_cold_was_gzip
+            && !remote_cold.iter().any(|i| i.is_deleted)
+            && items_business_equal(&merged_cold, &remote_cold)
+    };
 
     let active_count = merged.items.len();
     let suffix = format_counts_suffix(&merged);
 
-    if remote_has_clean_json && remote_md_matches {
-        // Keep remote metadata untouched so we don't trigger unnecessary churn
-        if let Some(ref remote) = remote_store {
-            merged.last_modified = remote.last_modified.clone();
-            merged.last_md_hash = remote.last_md_hash.clone();
+    if remote_hot_clean_and_same && remote_cold_clean_and_same {
+        if let Some(ref rh) = remote_hot {
+            merged.last_modified = rh.last_modified.clone();
         }
         let pulled_remote = !stores_business_equal(local, &merged);
         let msg = if pulled_remote {
@@ -545,73 +693,63 @@ pub async fn sync_with_webdav(
         };
         let next_state = WebDavSyncState {
             dir_url,
-            json_fingerprint: remote_json_fp,
-            md_fingerprint: remote_md_fp,
+            json_fingerprint: remote_hot_fp,
+            completed_fingerprint: remote_cold_fp,
+            md_fingerprint: None,
         };
         return Ok(SyncOutcome {
             store: merged,
             result,
             sync_state: next_state,
-            skipped_no_change: !pulled_remote && base.is_some(),
+            skipped_no_change: !pulled_remote && effective_base.is_some(),
         });
     }
 
-    // 5. Upload only what actually changed
-    merged.last_md_hash = Some(fresh_hash);
-    merged.last_modified = now_utc_iso();
+    // 5. Upload only the shard(s) that actually changed (compact JSON + GZip)
+    let now_iso = now_utc_iso();
+    merged.last_modified = now_iso.clone();
+    merged_hot.last_modified = now_iso;
 
-    let fresh_json = serde_json::to_string_pretty(&merged)
-        .map_err(|e| format!("序列化同步数据失败: {}", e))?;
+    if !remote_hot_clean_and_same {
+        let compact_hot = serde_json::to_string(&merged_hot)
+            .map_err(|e| format!("序列化热数据失败: {}", e))?;
+        put_remote_gzip(&client, cfg, &hot_url, &compact_hot).await?;
+    }
 
-    put_remote_text(
-        &client,
-        cfg,
-        &json_url,
-        "application/json; charset=utf-8",
-        fresh_json,
-    )
-    .await?;
-
-    if !remote_md_matches {
-        put_remote_text(
-            &client,
-            cfg,
-            &md_url,
-            "text/markdown; charset=utf-8",
-            fresh_md,
-        )
-        .await?;
+    if !remote_cold_clean_and_same {
+        let archive = CompletedArchiveData {
+            schema_version: merged.schema_version,
+            items: merged_cold,
+        };
+        let compact_cold = serde_json::to_string(&archive)
+            .map_err(|e| format!("序列化已完成归档失败: {}", e))?;
+        put_remote_gzip(&client, cfg, &cold_url, &compact_cold).await?;
     }
 
     // 6. Refresh remote fingerprints (~1 KB PROPFIND) so the next poll can fast-skip
-    if let Ok(RemoteDirProbe::Listed { json_fp, md_fp }) =
+    if let Ok(RemoteDirProbe::Listed { hot_fp, cold_fp }) =
         probe_remote_dir(&client, cfg, &dir_url).await
     {
-        remote_json_fp = json_fp;
-        remote_md_fp = md_fp;
+        remote_hot_fp = hot_fp;
+        remote_cold_fp = cold_fp;
     } else {
-        remote_json_fp = None;
-        remote_md_fp = None;
+        remote_hot_fp = None;
+        remote_cold_fp = None;
     }
-
-    let msg = if markdown_imported {
-        format!("同步成功（已合并外部 Markdown 变更，共 {}）", suffix)
-    } else {
-        format!("同步成功（共 {}）", suffix)
-    };
 
     let result = SyncResult {
         success: true,
-        message: msg,
+        message: format!("同步成功（共 {}）", suffix),
         synced_at: now_utc_iso(),
         merged_count: active_count,
-        markdown_imported,
+        markdown_imported: false,
     };
 
     let next_state = WebDavSyncState {
         dir_url,
-        json_fingerprint: remote_json_fp,
-        md_fingerprint: remote_md_fp,
+        json_fingerprint: remote_hot_fp,
+        completed_fingerprint: remote_cold_fp,
+        md_fingerprint: None,
     };
 
     Ok(SyncOutcome {
@@ -625,9 +763,37 @@ pub async fn sync_with_webdav(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    fn sample_todo(id: &str, completed: bool, updated: &str) -> TodoItem {
+        TodoItem {
+            id: id.to_string(),
+            title: format!("task-{}", id),
+            note: "hello world 你好世界".to_string(),
+            is_completed: completed,
+            is_pinned: false,
+            sort_order: 0,
+            tags: Vec::new(),
+            reminder_at: None,
+            repeat_rule: None,
+            todo_type: None,
+            dosage: String::new(),
+            daily_times: Vec::new(),
+            checkins: BTreeMap::new(),
+            reminder_fired: false,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: updated.to_string(),
+            completed_at: if completed {
+                Some(updated.to_string())
+            } else {
+                None
+            },
+            is_deleted: false,
+        }
+    }
 
     #[test]
-    fn parses_jianguoyun_propfind_xml() {
+    fn parses_jianguoyun_propfind_xml_for_hot_and_cold() {
         let sample = r#"<?xml version="1.0" encoding="UTF-8" standalone="no"?>
         <d:multistatus xmlns:d="DAV:" xmlns:s="http://ns.jianguoyun.com">
           <d:response>
@@ -639,31 +805,92 @@ mod tests {
             <d:propstat>
               <d:prop>
                 <d:getetag>UEQGZ3UjKk3nB8uvBmVIFw</d:getetag>
-                <d:getcontentlength>66964</d:getcontentlength>
+                <d:getcontentlength>7280</d:getcontentlength>
                 <d:getlastmodified>Fri, 11 Dec 2026 21:50:54 GMT</d:getlastmodified>
               </d:prop>
             </d:propstat>
           </d:response>
           <d:response>
-            <d:href>/dav/todo/todos.md</d:href>
+            <d:href>/dav/todo/completed.json</d:href>
             <d:propstat>
               <d:prop>
-                <d:getetag>&quot;abc-md-etag&quot;</d:getetag>
-                <d:getcontentlength>51663</d:getcontentlength>
+                <d:getetag>&quot;cold-etag-1&quot;</d:getetag>
+                <d:getcontentlength>13269</d:getcontentlength>
                 <d:getlastmodified>Wed, 09 Dec 2026 14:47:44 GMT</d:getlastmodified>
               </d:prop>
             </d:propstat>
           </d:response>
         </d:multistatus>"#;
 
-        let (json_fp, md_fp) = parse_propfind_listing(sample);
+        let (hot_fp, cold_fp) = parse_propfind_listing(sample);
         assert_eq!(
-            json_fp.as_deref(),
-            Some("e=UEQGZ3UjKk3nB8uvBmVIFw|lm=Fri, 11 Dec 2026 21:50:54 GMT|len=66964")
+            hot_fp.as_deref(),
+            Some("e=UEQGZ3UjKk3nB8uvBmVIFw|lm=Fri, 11 Dec 2026 21:50:54 GMT|len=7280")
         );
         assert_eq!(
-            md_fp.as_deref(),
-            Some("e=abc-md-etag|lm=Wed, 09 Dec 2026 14:47:44 GMT|len=51663")
+            cold_fp.as_deref(),
+            Some("e=cold-etag-1|lm=Wed, 09 Dec 2026 14:47:44 GMT|len=13269")
         );
+    }
+
+    #[test]
+    fn gzip_roundtrip_and_plain_json_compat() {
+        let plain = r#"{"schemaVersion":1,"items":[{"title":"测试中文压缩"}]}"#;
+        let gz = encode_gzip(plain).expect("encode gzip");
+        assert!(is_gzip_bytes(&gz));
+
+        let (decoded_gz, was_gz) = decode_maybe_gzip(&gz).expect("decode gzip");
+        assert!(was_gz);
+        assert_eq!(decoded_gz, plain);
+
+        let (decoded_plain, was_gz_plain) =
+            decode_maybe_gzip(plain.as_bytes()).expect("decode plain");
+        assert!(!was_gz_plain);
+        assert_eq!(decoded_plain, plain);
+    }
+
+    #[test]
+    fn split_and_combine_hot_cold_preserves_all_items() {
+        let mut store = TodoStoreData::default();
+        store.items.push(sample_todo("a1", false, "2026-01-02T00:00:00Z"));
+        store.items.push(sample_todo("c1", true, "2026-01-03T00:00:00Z"));
+
+        let (hot, cold) = split_hot_cold(&store);
+        assert_eq!(hot.items.len(), 1);
+        assert_eq!(hot.items[0].id, "a1");
+        assert_eq!(cold.len(), 1);
+        assert_eq!(cold[0].id, "c1");
+
+        let recombined = combine_hot_cold(Some(hot), cold).expect("combined");
+        assert!(stores_business_equal(&store, &recombined));
+    }
+
+    #[test]
+    fn ignores_stale_base_when_remote_dir_changes() {
+        let base = TodoStoreData::default();
+        let same = WebDavSyncState {
+            dir_url: "https://dav.example.com/dav/todo".to_string(),
+            json_fingerprint: None,
+            completed_fingerprint: None,
+            md_fingerprint: None,
+        };
+        assert!(resolve_effective_base(
+            Some(&base),
+            Some(&same),
+            "https://dav.example.com/dav/todo"
+        )
+        .is_some());
+        assert!(resolve_effective_base(
+            Some(&base),
+            Some(&same),
+            "https://other.example.com/dav/todo"
+        )
+        .is_none());
+        assert!(resolve_effective_base(
+            Some(&base),
+            None,
+            "https://other.example.com/dav/todo"
+        )
+        .is_some());
     }
 }
