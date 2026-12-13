@@ -30,6 +30,28 @@ fn med_rule_needs_anchor(rule: &str) -> bool {
     parse_every_n_days(rule).is_some() || matches!(rule, "weekly" | "monthly")
 }
 
+/// Compares two stores by their effective business content (active items + medications),
+/// ignoring transport/metadata timestamps (`last_modified`, `last_md_hash`) and vector ordering.
+pub fn stores_business_equal(a: &TodoStoreData, b: &TodoStoreData) -> bool {
+    let mut a_items: Vec<&TodoItem> = a.items.iter().filter(|i| !i.is_deleted).collect();
+    let mut b_items: Vec<&TodoItem> = b.items.iter().filter(|i| !i.is_deleted).collect();
+    if a_items.len() != b_items.len() || a.medications.len() != b.medications.len() {
+        return false;
+    }
+
+    a_items.sort_by(|x, y| x.id.cmp(&y.id));
+    b_items.sort_by(|x, y| x.id.cmp(&y.id));
+    if a_items != b_items {
+        return false;
+    }
+
+    let mut a_meds: Vec<&MedicationPlan> = a.medications.iter().collect();
+    let mut b_meds: Vec<&MedicationPlan> = b.medications.iter().collect();
+    a_meds.sort_by(|x, y| x.id.cmp(&y.id));
+    b_meds.sort_by(|x, y| x.id.cmp(&y.id));
+    a_meds == b_meds
+}
+
 /// Removes any legacy `is_deleted: true` entries, auto-migrates legacy v1.4.x medicine todos
 /// into `store.medications`, and prunes check-ins older than 90 days.
 pub fn strip_deleted(store: &mut TodoStoreData) -> bool {

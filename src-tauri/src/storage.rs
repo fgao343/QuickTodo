@@ -2,6 +2,7 @@ use crate::markdown::{export_markdown, merge_external_markdown, sha256_hex};
 use crate::merge::strip_deleted;
 use crate::models::{
     new_short_id, now_utc_iso, parse_utc, AppSettings, TodoItem, TodoStoreData, TrashItem,
+    WebDavSyncState,
 };
 use chrono::{Duration, Utc};
 use std::fs;
@@ -39,6 +40,10 @@ impl Storage {
         self.data_dir.join("last_synced.json")
     }
 
+    pub fn sync_state_path(&self) -> PathBuf {
+        self.data_dir.join("sync_state.json")
+    }
+
     pub fn trash_path(&self) -> PathBuf {
         self.data_dir.join("trash.json")
     }
@@ -71,6 +76,18 @@ impl Storage {
         let json = serde_json::to_string_pretty(store)
             .map_err(|e| format!("序列化同步基准失败: {}", e))?;
         atomic_write(&self.last_synced_path(), &json)
+    }
+
+    pub fn load_sync_state(&self) -> Option<WebDavSyncState> {
+        let path = self.sync_state_path();
+        let raw = fs::read_to_string(&path).ok()?;
+        serde_json::from_str::<WebDavSyncState>(&raw).ok()
+    }
+
+    pub fn save_sync_state(&self, state: &WebDavSyncState) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(state)
+            .map_err(|e| format!("序列化同步元数据失败: {}", e))?;
+        atomic_write(&self.sync_state_path(), &json)
     }
 
     pub fn load_trash(&self) -> Vec<TrashItem> {

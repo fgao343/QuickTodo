@@ -160,7 +160,7 @@ const state: UIState = {
       username: "",
       password: "",
       autoSync: true,
-      syncIntervalSecs: 120,
+      syncIntervalSecs: 900,
     },
   },
   todos: [],
@@ -217,6 +217,7 @@ let toastTimer: number | null = null;
 let autoSyncDebounce: number | null = null;
 let pendingResync = false;
 let periodicSyncTimer: number | null = null;
+let lastSyncCompletedAtMs = 0;
 let draggedId: string | null = null;
 let lastChipClickTag = "";
 let lastChipClickAt = 0;
@@ -416,8 +417,11 @@ function setupPeriodicSync() {
     periodicSyncTimer = null;
   }
   if (!state.settings.webdav.enabled || !state.settings.webdav.autoSync) return;
-  const secs = Math.max(30, state.settings.webdav.syncIntervalSecs || 120);
+  const rawSecs = state.settings.webdav.syncIntervalSecs;
+  if (rawSecs === 0) return;
+  const secs = Math.max(60, rawSecs || 900);
   periodicSyncTimer = window.setInterval(() => {
+    if (document.hidden) return;
     void triggerSync(true);
   }, secs * 1000);
 }
@@ -747,12 +751,17 @@ function captureCurrentSettingsTabIntoDraft() {
     const user = document.getElementById("wd-user") as HTMLInputElement | null;
     const pass = document.getElementById("wd-pass") as HTMLInputElement | null;
     const auto = document.getElementById("wd-autosync") as HTMLInputElement | null;
+    const interval = document.getElementById("wd-interval") as HTMLSelectElement | null;
     if (en) d.webdav.enabled = en.checked;
     if (url) d.webdav.serverUrl = url.value.trim();
     if (dir) d.webdav.remoteDir = dir.value.trim() || "QuickTodo";
     if (user) d.webdav.username = user.value.trim();
     if (pass) d.webdav.password = pass.value;
     if (auto) d.webdav.autoSync = auto.checked;
+    if (interval) {
+      const parsed = Number(interval.value);
+      d.webdav.syncIntervalSecs = Number.isFinite(parsed) && parsed >= 0 ? parsed : 900;
+    }
   }
 }
 
@@ -777,6 +786,7 @@ async function triggerSync(silent: boolean) {
     const resp = await api.syncNow();
     state.todos = resp.items;
     setMedsAndSyncAlarms(resp.medications, true);
+    lastSyncCompletedAtMs = Date.now();
     state.syncStatusText = `已同步 ${formatClockTime(resp.result.syncedAt)}`;
     if (!silent || resp.result.markdownImported) {
       showToast(resp.result.message);
@@ -2598,6 +2608,18 @@ function renderSettingsModal(): string {
           <span>修改后自动同步并定时拉取</span>
           <input type="checkbox" id="wd-autosync" ${w.autoSync ? "checked" : ""} />
         </label>
+        <div class="field">
+          <label>定时检查间隔（已启用轻量变更检测，无改动不上传）</label>
+          <select class="select" id="wd-interval">
+            <option value="300" ${w.syncIntervalSecs === 300 ? "selected" : ""}>每 5 分钟</option>
+            <option value="900" ${
+              ![0, 300, 1800, 3600].includes(w.syncIntervalSecs) ? "selected" : ""
+            }>每 15 分钟（推荐）</option>
+            <option value="1800" ${w.syncIntervalSecs === 1800 ? "selected" : ""}>每 30 分钟</option>
+            <option value="3600" ${w.syncIntervalSecs === 3600 ? "selected" : ""}>每 60 分钟</option>
+            <option value="0" ${w.syncIntervalSecs === 0 ? "selected" : ""}>仅修改 / 切回窗口时同步（最省流量）</option>
+          </select>
+        </div>
       </div>
       <div class="row-wrap">
         <button class="btn sm" id="wd-test-btn">测试连接</button>
@@ -2647,7 +2669,7 @@ function renderSettingsModal(): string {
           ${bodyHtml}
         </div>
         <div class="modal-footer">
-          <span class="hint">QuickTodo v1.8.4</span>
+          <span class="hint">QuickTodo v1.8.5</span>
           <div class="row-wrap">
             <button class="btn" id="settings-cancel-btn">取消</button>
             <button class="btn primary" id="settings-save-btn">保存设置</button>
@@ -5553,9 +5575,9 @@ function bindEvents() {
         typeof parsed.autoSync === "boolean" ? parsed.autoSync : true;
       const syncIntervalSecs =
         typeof parsed.syncIntervalSecs === "number" &&
-        parsed.syncIntervalSecs >= 30
+        (parsed.syncIntervalSecs === 0 || parsed.syncIntervalSecs >= 60)
           ? parsed.syncIntervalSecs
-          : 120;
+          : 900;
       const enabled =
         typeof parsed.enabled === "boolean" ? parsed.enabled : true;
       return {
@@ -5921,9 +5943,19 @@ document.addEventListener("visibilitychange", () => {
     if (autoSyncDebounce !== null) {
       flushAutoSyncNow();
     }
-  } else if (!state.platform.isDesktop) {
-    void drainAndroidPendingCheckins();
-    if (state.showSettings) render();
+  } else {
+    if (!state.platform.isDesktop) {
+      void drainAndroidPendingCheckins();
+      if (state.showSettings) render();
+    }
+    if (
+      state.settings.webdav.enabled &&
+      state.settings.webdav.autoSync &&
+      !state.syncing &&
+      Date.now() - lastSyncCompletedAtMs >= 60_000
+    ) {
+      void triggerSync(true);
+    }
   }
 });
 

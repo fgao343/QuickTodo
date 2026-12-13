@@ -843,22 +843,32 @@ pub async fn sync_now(
     };
 
     let base_snapshot = state.storage.load_last_synced();
-    let (uploaded, result) =
-        webdav::sync_with_webdav(base_snapshot.as_ref(), &local_snapshot, &cfg).await?;
+    let prev_sync_state = state.storage.load_sync_state();
+    let outcome = webdav::sync_with_webdav(
+        base_snapshot.as_ref(),
+        &local_snapshot,
+        prev_sync_state.as_ref(),
+        &cfg,
+    )
+    .await?;
+
+    let _ = state.storage.save_sync_state(&outcome.sync_state);
 
     let (visible_items, visible_meds) = {
         let mut guard = state.store.lock().map_err(|_| "状态锁异常".to_string())?;
-        let mut final_store = if guard.last_modified != local_snapshot.last_modified {
-            // Preserve local edits/check-ins made while WebDAV network I/O was in flight
-            crate::merge::three_way_merge(Some(&local_snapshot), &guard, &uploaded)
-        } else {
-            uploaded.clone()
-        };
-        state.storage.save_store(&mut final_store)?;
-        // Record the exact snapshot that actually reached the cloud as the next merge base
-        let _ = state.storage.save_last_synced(&uploaded);
-        *guard = final_store;
-        sync_mobile_reminders(&app, &guard.items);
+        if !outcome.skipped_no_change {
+            let mut final_store = if guard.last_modified != local_snapshot.last_modified {
+                // Preserve local edits/check-ins made while WebDAV network I/O was in flight
+                crate::merge::three_way_merge(Some(&local_snapshot), &guard, &outcome.store)
+            } else {
+                outcome.store.clone()
+            };
+            state.storage.save_store(&mut final_store)?;
+            // Record the exact snapshot that actually reached the cloud as the next merge base
+            let _ = state.storage.save_last_synced(&outcome.store);
+            *guard = final_store;
+            sync_mobile_reminders(&app, &guard.items);
+        }
         (
             active_sorted_items(&guard.items),
             sorted_medications(&guard.medications),
@@ -866,7 +876,7 @@ pub async fn sync_now(
     };
 
     Ok(SyncCommandResponse {
-        result,
+        result: outcome.result,
         items: visible_items,
         medications: visible_meds,
     })

@@ -401,7 +401,18 @@ fn default_true() -> bool {
 }
 
 fn default_sync_interval() -> u64 {
-    120
+    900
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WebDavSyncState {
+    #[serde(default)]
+    pub dir_url: String,
+    #[serde(default)]
+    pub json_fingerprint: Option<String>,
+    #[serde(default)]
+    pub md_fingerprint: Option<String>,
 }
 
 impl Default for WebDavConfig {
