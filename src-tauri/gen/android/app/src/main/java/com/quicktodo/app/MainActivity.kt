@@ -6,6 +6,7 @@ import android.app.AlarmManager
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -191,11 +192,37 @@ class AndroidSettingsBridge(private val activity: Activity) {
     }
   }
 
+  private fun resolveDefaultBrowserPackage(): String? {
+    return try {
+      val pm = activity.packageManager
+      val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).apply {
+        addCategory(Intent.CATEGORY_BROWSABLE)
+      }
+      val resolved = pm.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY)
+      val pkg = resolved?.activityInfo?.packageName
+      if (!pkg.isNullOrBlank() && pkg != "android" && !pkg.contains("resolver", ignoreCase = true)) {
+        return pkg
+      }
+      val candidates = pm.queryIntentActivities(probe, PackageManager.MATCH_ALL)
+      candidates
+        .mapNotNull { it.activityInfo?.packageName }
+        .firstOrNull { it != "android" && !it.contains("resolver", ignoreCase = true) }
+    } catch (_: Exception) {
+      null
+    }
+  }
+
   @JavascriptInterface
   fun openExternalUrl(url: String) {
     val clean = url.trim()
     if (!clean.startsWith("https://") && !clean.startsWith("http://")) return
-    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean))
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
+      addCategory(Intent.CATEGORY_BROWSABLE)
+      val browserPkg = resolveDefaultBrowserPackage()
+      if (!browserPkg.isNullOrBlank()) {
+        setPackage(browserPkg)
+      }
+    }
     startIntentSafely(intent, fallbackToDetails = false)
   }
 

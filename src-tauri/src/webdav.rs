@@ -35,7 +35,7 @@ enum RemoteDirProbe {
 fn build_client() -> Result<Client, String> {
     Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent("QuickTodo/1.8.6")
+        .user_agent("QuickTodo/1.8.7")
         .build()
         .map_err(|e| format!("初始化网络客户端失败: {}", e))
 }
