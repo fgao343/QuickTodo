@@ -180,5 +180,6 @@ QuickTodo 是一款基于 **Tauri 2.0（Rust 后端 + TypeScript/HTML/CSS 共享
   - Windows：`release/QuickTodo.exe`
   - Android：**必须带版本号与编译时间戳**：`release/QuickTodo-android-v<version>-<yyyyMMdd-HHmm>.apk`
 - **GitHub Actions 云端自动打包（`.github/workflows/release.yml`）**：
-  - **触发方式**：① 推送 `v*` 标签（如 `git tag v1.8.0 && git push origin v1.8.0`）自动并行编译 Windows + Android 并发布到 GitHub Releases；② 在 GitHub 网页 `Actions → Build & Release QuickTodo → Run workflow` 手动触发（可选是否同时创建 Release，始终上传 Artifacts 供下载）。
+  - **触发方式**：① 推送 `v*` 标签（如 `git tag v1.8.0 && git push origin v1.8.0`）自动并行编译 Windows（`QuickTodo.exe`）+ macOS Universal DMG（`QuickTodo-macos-v<version>-universal.dmg`，同时兼容 Apple Silicon 与 Intel）+ Android arm64 APK 并发布到 GitHub Releases；② 在 GitHub 网页 `Actions → Build & Release QuickTodo → Run workflow` 手动触发（可选是否同时创建 Release，始终上传 Artifacts 供下载）。
+  - **macOS 安装与更新**：未配置 Apple Developer 签名公证时，首次打开需执行 `xattr -cr /Applications/QuickTodo.app` 或在系统设置中放行；`updater.rs` 已适配 macOS 平台优先匹配 Release 中的 universal `.dmg`。
   - **Android 固定签名（强烈推荐配置一次）**：`build.gradle.kts` 支持通过 GitHub Secrets（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`）使用固定签名证书，确保云端每次编出的 APK 签名一致、可直接覆盖安装不丢本地数据；未配置时自动回退 debug 签名仍可正常出包。

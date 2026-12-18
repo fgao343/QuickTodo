@@ -100,7 +100,21 @@ fn pick_platform_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
                     .find(|a| a.name.to_lowercase().ends_with(".exe"))
             })
     }
-    #[cfg(not(any(target_os = "android", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    {
+        assets
+            .iter()
+            .find(|a| {
+                let name = a.name.to_lowercase();
+                name.ends_with(".dmg") && name.contains("universal")
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_lowercase().ends_with(".dmg"))
+            })
+    }
+    #[cfg(not(any(target_os = "android", target_os = "windows", target_os = "macos")))]
     {
         let _ = assets;
         None

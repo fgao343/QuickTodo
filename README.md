@@ -68,8 +68,9 @@ npx tauri android build --apk --target aarch64
 
 ## GitHub Actions 云端自动打包
 
-仓库已内置 [`.github/workflows/release.yml`](./.github/workflows/release.yml)，支持云端并行编译 Windows（`QuickTodo.exe`）与 Android arm64 APK：
+仓库已内置 [`.github/workflows/release.yml`](./.github/workflows/release.yml)，支持云端并行编译 Windows（`QuickTodo.exe`）、macOS（`QuickTodo-macos-v<版本号>-universal.dmg`，通用架构，同时兼容 Apple Silicon 与 Intel Mac）与 Android arm64 APK：
 
-- **打 Tag 自动发版**：执行 `git tag v1.8.0 && git push origin v1.8.0`，构建完成后自动创建 GitHub Release 并挂载双端安装包。
+- **打 Tag 自动发版**：执行 `git tag v1.8.0 && git push origin v1.8.0`，构建完成后自动创建 GitHub Release 并挂载三端安装包。
 - **手动触发打包**：进入 GitHub 仓库 → **Actions** → **Build & Release QuickTodo** → **Run workflow**（可按需勾选是否同时发布到 Releases，构建产物均会保存在 Artifacts 中供下载）。
+- **macOS 首次打开提示**：由于未配置 Apple Developer 签名与公证，下载 `.dmg` 拖入「应用程序」后若系统提示无法验证开发者，可在终端执行一次 `xattr -cr /Applications/QuickTodo.app` 或在「系统设置 → 隐私与安全性」点击「仍要打开」。
 - **保持 Android 签名一致（可选，推荐）**：在仓库 **Settings → Secrets and variables → Actions** 添加 4 个 Secret（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`），即可每次覆盖安装不丢数据（可直接把本机 `%USERPROFILE%\.android\debug.keystore` 转 Base64 上传，密码 `android`，别名 `androiddebugkey`）。
