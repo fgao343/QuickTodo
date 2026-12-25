@@ -459,9 +459,9 @@ function reconcileActiveReminderBanners() {
 
   if (state.activeReminder) {
     const fresh = state.todos.find((t) => t.id === state.activeReminder?.id);
-    if (!fresh || fresh.isCompleted || fresh.isDeleted) {
+    if (!fresh || fresh.isCompleted || fresh.isDeleted || !fresh.reminderAt) {
       state.activeReminder = null;
-    } else if (fresh.reminderAt) {
+    } else {
       const targetMs = Date.parse(fresh.reminderAt);
       if (!Number.isNaN(targetMs) && targetMs > Date.now() + 5000) {
         state.activeReminder = null;
@@ -2685,7 +2685,7 @@ function renderSettingsModal(): string {
           ${bodyHtml}
         </div>
         <div class="modal-footer">
-          <span class="hint">QuickTodo v1.8.7</span>
+          <span class="hint">QuickTodo v1.8.8</span>
           <div class="row-wrap">
             <button class="btn" id="settings-cancel-btn">取消</button>
             <button class="btn primary" id="settings-save-btn">保存设置</button>

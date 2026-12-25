@@ -61,6 +61,8 @@ object ReminderAlarmHelper {
   private const val KEY_PENDING_CHECKINS = "pending_checkins_json"
   private const val KEY_REMINDER_SOUND = "reminder_sound_id"
   private const val KEY_WEBDAV_CONFIG = "webdav_config_json"
+  private const val KEY_FIRED_NOTIFS_JSON = "fired_notifs_json"
+  private const val KEY_SNOOZED_ALARMS_JSON = "snoozed_alarms_json"
   private const val REPEAT_RULE_MED_SLOT = "med_slot"
 
   const val EXTRA_NOTIF_ID = "qt_notif_id"
@@ -505,14 +507,10 @@ object ReminderAlarmHelper {
     }
   }
 
-  private fun stableId(rawId: String): Int {
-    var hash = 2166136261L
-    for (b in rawId.toByteArray(Charsets.UTF_8)) {
-      hash = hash xor (b.toLong() and 0xffL)
-      hash = (hash * 16777619L) and 0xffffffffL
-    }
-    val positive = (hash and 0x7fffffffL).toInt()
-    return if (positive < 1000) positive + 1000 else positive
+  private fun stableId(rawId: String): Int = ReminderReconcileLogic.stableId(rawId)
+
+  fun canonicalBaseNotifId(todoId: String, slot: String, fallbackNotifId: Int): Int {
+    return ReminderReconcileLogic.canonicalBaseNotifId(todoId, slot, fallbackNotifId)
   }
 
   private fun buildReceiverPendingIntent(
@@ -741,7 +739,7 @@ object ReminderAlarmHelper {
 
   fun dismissNotificationAndSnooze(context: Context, notifId: Int) {
     if (notifId <= 0) return
-    val snoozeId = notifId + 100000
+    val snoozeId = notifId + ReminderReconcileLogic.SNOOZE_NOTIF_OFFSET
     cancelSingleAlarm(context, snoozeId)
     if (activeForegroundNotifId == notifId || activeForegroundNotifId == snoozeId) {
       removeForegroundOnDestroy = true
@@ -757,6 +755,41 @@ object ReminderAlarmHelper {
       nmc.cancel(snoozeId)
     } catch (_: Exception) {
     }
+    ReminderAlertActivity.dismissIfMatching(notifId = notifId, snoozeId = snoozeId)
+  }
+
+  private fun dismissSpecificNotification(
+    context: Context,
+    rawNotifId: Int,
+    todoId: String,
+    slot: String
+  ) {
+    val baseId = canonicalBaseNotifId(todoId, slot, rawNotifId)
+    val snoozeId = if (baseId > 0) baseId + ReminderReconcileLogic.SNOOZE_NOTIF_OFFSET else -1
+    if (baseId > 0) {
+      dismissNotificationAndSnooze(context, baseId)
+    }
+    if (rawNotifId > 0 && rawNotifId != baseId && rawNotifId != snoozeId) {
+      cancelSingleAlarm(context, rawNotifId)
+      if (activeForegroundNotifId == rawNotifId) {
+        removeForegroundOnDestroy = true
+        stopAllAlertEffects(context)
+        try {
+          context.stopService(Intent(context, ReminderPlaybackService::class.java))
+        } catch (_: Exception) {
+        }
+      }
+      try {
+        NotificationManagerCompat.from(context).cancel(rawNotifId)
+      } catch (_: Exception) {
+      }
+    }
+    ReminderAlertActivity.dismissIfMatching(
+      notifId = rawNotifId,
+      snoozeId = snoozeId,
+      todoId = todoId,
+      slot = slot
+    )
   }
 
   fun dismissActiveNotificationsBySlot(context: Context, slot: String) {
@@ -766,7 +799,8 @@ object ReminderAlarmHelper {
       for (sbn in nm.activeNotifications) {
         val sbnSlot = sbn.notification?.extras?.getString(EXTRA_SLOT) ?: ""
         if (sbnSlot == slot) {
-          dismissNotificationAndSnooze(context, sbn.id)
+          val sbnTodoId = sbn.notification?.extras?.getString(EXTRA_TODO_ID) ?: ""
+          dismissSpecificNotification(context, sbn.id, sbnTodoId, sbnSlot)
         }
       }
     } catch (_: Exception) {
@@ -780,11 +814,163 @@ object ReminderAlarmHelper {
       for (sbn in nm.activeNotifications) {
         val sbnTodoId = sbn.notification?.extras?.getString(EXTRA_TODO_ID) ?: ""
         if (sbnTodoId == todoId) {
-          dismissNotificationAndSnooze(context, sbn.id)
+          val sbnSlot = sbn.notification?.extras?.getString(EXTRA_SLOT) ?: ""
+          dismissSpecificNotification(context, sbn.id, sbnTodoId, sbnSlot)
         }
       }
     } catch (_: Exception) {
     }
+  }
+
+  fun recordFiredNotification(context: Context, notifId: Int, todoId: String, slot: String) {
+    val cleanTodoId = todoId.trim()
+    val cleanSlot = slot.trim()
+    if (ReminderReconcileLogic.isTestNotification(notifId, cleanTodoId)) return
+    val baseId = canonicalBaseNotifId(cleanTodoId, cleanSlot, notifId)
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val raw = prefs.getString(KEY_FIRED_NOTIFS_JSON, "[]") ?: "[]"
+    val next = JSONArray()
+    try {
+      val arr = JSONArray(raw)
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val existingNotifId = obj.optInt("notifId", -1)
+        val existingBaseId = obj.optInt("baseNotifId", -1)
+        if (existingNotifId == notifId && existingBaseId == baseId) continue
+        if (baseId > 0 && existingBaseId == baseId) continue
+        next.put(obj)
+      }
+    } catch (_: Exception) {
+    }
+    next.put(
+      JSONObject().apply {
+        put("notifId", notifId)
+        put("baseNotifId", baseId)
+        put("id", cleanTodoId)
+        put("slot", cleanSlot)
+      }
+    )
+    val capped = if (next.length() > 100) {
+      JSONArray().also { trimmed ->
+        for (i in (next.length() - 100) until next.length()) {
+          trimmed.put(next.getJSONObject(i))
+        }
+      }
+    } else {
+      next
+    }
+    prefs.edit().putString(KEY_FIRED_NOTIFS_JSON, capped.toString()).apply()
+  }
+
+  fun clearFiredNotification(
+    context: Context,
+    notifId: Int,
+    todoId: String = "",
+    slot: String = ""
+  ) {
+    val cleanTodoId = todoId.trim()
+    val cleanSlot = slot.trim()
+    val targetBaseId = if (cleanTodoId.isNotEmpty() || cleanSlot.isNotEmpty()) {
+      canonicalBaseNotifId(cleanTodoId, cleanSlot, notifId)
+    } else {
+      notifId
+    }
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val raw = prefs.getString(KEY_FIRED_NOTIFS_JSON, "[]") ?: "[]"
+    if (raw == "[]") return
+    val kept = JSONArray()
+    var changed = false
+    try {
+      val arr = JSONArray(raw)
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val entryNotifId = obj.optInt("notifId", -1)
+        val entryBaseId = obj.optInt("baseNotifId", -1)
+        val entryTodoId = obj.optString("id", "").trim()
+        val entrySlot = obj.optString("slot", "").trim()
+        val matches =
+          (notifId > 0 && (entryNotifId == notifId || entryBaseId == notifId)) ||
+            (targetBaseId > 0 && (entryNotifId == targetBaseId || entryBaseId == targetBaseId)) ||
+            (cleanSlot.isNotEmpty() && entrySlot == cleanSlot) ||
+            (cleanSlot.isEmpty() && cleanTodoId.isNotEmpty() && entrySlot.isEmpty() && entryTodoId == cleanTodoId)
+        if (matches) {
+          changed = true
+        } else {
+          kept.put(obj)
+        }
+      }
+    } catch (_: Exception) {
+      return
+    }
+    if (changed) {
+      prefs.edit().putString(KEY_FIRED_NOTIFS_JSON, kept.toString()).apply()
+    }
+  }
+
+  fun scheduleSnoozeAlarm(
+    context: Context,
+    origNotifId: Int,
+    todoId: String,
+    title: String,
+    body: String,
+    slot: String,
+    dosage: String,
+    delayMs: Long = 10 * 60 * 1000L
+  ): Int {
+    val appCtx = context.applicationContext
+    val baseId = canonicalBaseNotifId(todoId, slot, origNotifId)
+    val snoozeId = if (baseId > 0) baseId + ReminderReconcileLogic.SNOOZE_NOTIF_OFFSET else 199999
+    if (baseId > 0) {
+      dismissNotificationAndSnooze(appCtx, baseId)
+    }
+    if (origNotifId > 0 && origNotifId != baseId && origNotifId != snoozeId) {
+      cancelSingleAlarm(appCtx, origNotifId)
+      try {
+        NotificationManagerCompat.from(appCtx).cancel(origNotifId)
+      } catch (_: Exception) {
+      }
+    }
+    clearFiredNotification(appCtx, origNotifId, todoId, slot)
+    val nextMs = System.currentTimeMillis() + delayMs
+    scheduleSingleAlarm(
+      appCtx,
+      snoozeId,
+      todoId,
+      title,
+      body,
+      "",
+      slot,
+      dosage,
+      nextMs
+    )
+    if (!ReminderReconcileLogic.isTestNotification(baseId, todoId)) {
+      val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+      val raw = prefs.getString(KEY_SNOOZED_ALARMS_JSON, "[]") ?: "[]"
+      val kept = JSONArray()
+      try {
+        val arr = JSONArray(raw)
+        for (i in 0 until arr.length()) {
+          val obj = arr.optJSONObject(i) ?: continue
+          val existingNotifId = obj.optInt("notifId", -1)
+          val existingBaseId = obj.optInt("baseNotifId", -1)
+          if (existingNotifId != snoozeId && (baseId <= 0 || existingBaseId != baseId)) {
+            kept.put(obj)
+          }
+        }
+      } catch (_: Exception) {
+      }
+      kept.put(
+        JSONObject().apply {
+          put("notifId", snoozeId)
+          put("baseNotifId", baseId)
+          put("id", todoId.trim())
+          put("slot", slot.trim())
+          put("triggerAtMs", nextMs)
+        }
+      )
+      prefs.edit().putString(KEY_SNOOZED_ALARMS_JSON, kept.toString()).apply()
+    }
+    return snoozeId
   }
 
   private fun parseEveryNDays(rule: String): Int? {
@@ -1122,6 +1308,11 @@ object ReminderAlarmHelper {
   }
 
   fun syncAllFromJson(context: Context, itemsJson: String): Int {
+    val arr = try {
+      JSONArray(itemsJson)
+    } catch (_: Exception) {
+      return 0
+    }
     ensureChannel(context)
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -1146,10 +1337,11 @@ object ReminderAlarmHelper {
     val saved = JSONArray()
     val savedMedPlans = JSONArray()
     val stillPendingNotifIds = HashSet<Int>()
+    val stillPendingTodoIds = HashSet<String>()
+    val stillPendingMedSlots = HashSet<String>()
     var count = 0
 
     try {
-      val arr = JSONArray(itemsJson)
       for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
         if (obj.optString("kind", "") == "med_plan") {
@@ -1191,6 +1383,7 @@ object ReminderAlarmHelper {
               dismissActiveNotificationsBySlot(context, slot)
             } else {
               stillPendingNotifIds.add(notifId)
+              stillPendingMedSlots.add(slot)
             }
 
             val nextMs = computeNextSlotTriggerMs(
@@ -1243,6 +1436,7 @@ object ReminderAlarmHelper {
             dismissActiveNotificationsByTodoId(context, id)
           } else {
             stillPendingNotifIds.add(notifId)
+            stillPendingTodoIds.add(id)
           }
           if (triggerAtMs <= now) {
             if (repeatRule.isNotEmpty()) {
@@ -1298,6 +1492,7 @@ object ReminderAlarmHelper {
           dismissActiveNotificationsBySlot(context, slot)
         } else if (uncheckedToday.isNotEmpty()) {
           stillPendingNotifIds.add(notifId)
+          stillPendingMedSlots.add(slot)
         }
 
         val merged = computeNextMergedMedSlotAlarm(
@@ -1338,25 +1533,127 @@ object ReminderAlarmHelper {
     } catch (_: Exception) {
     }
 
-    // Dismiss notifications for any previously scheduled reminder that is now completed, disabled, or deleted
-    for ((oldId, oldObj) in oldNotifEntries) {
-      if (!stillPendingNotifIds.contains(oldId)) {
-        dismissNotificationAndSnooze(context, oldId)
-        val oldTodoId = oldObj.optString("id", "")
-        if (oldTodoId.isNotEmpty()) {
-          dismissActiveNotificationsByTodoId(context, oldTodoId)
+    // Layer 1: authoritative scan of live notification shade entries
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+      try {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        if (nm != null) {
+          for (sbn in nm.activeNotifications) {
+            val sbnTodoId = sbn.notification?.extras?.getString(EXTRA_TODO_ID)?.trim() ?: ""
+            val sbnSlot = sbn.notification?.extras?.getString(EXTRA_SLOT)?.trim() ?: ""
+            if (
+              !ReminderReconcileLogic.shouldKeepNotification(
+                sbn.id,
+                sbnTodoId,
+                sbnSlot,
+                stillPendingNotifIds,
+                stillPendingTodoIds,
+                stillPendingMedSlots
+              )
+            ) {
+              dismissSpecificNotification(context, sbn.id, sbnTodoId, sbnSlot)
+            }
+          }
         }
-        val oldSlot = oldObj.optString("slot", "")
+      } catch (_: Exception) {
+      }
+    }
+
+    // Layer 2a: dismiss notifications for previously scheduled reminders now completed, disabled, or deleted
+    for ((oldId, oldObj) in oldNotifEntries) {
+      val oldTodoId = oldObj.optString("id", "").trim()
+      val oldSlot = oldObj.optString("slot", "").trim()
+      if (
+        !stillPendingNotifIds.contains(oldId) &&
+        !ReminderReconcileLogic.shouldKeepNotification(
+          oldId,
+          oldTodoId,
+          oldSlot,
+          stillPendingNotifIds,
+          stillPendingTodoIds,
+          stillPendingMedSlots
+        )
+      ) {
+        dismissSpecificNotification(context, oldId, oldTodoId, oldSlot)
         if (oldSlot.isNotEmpty() && oldObj.optString("repeatRule", "") == REPEAT_RULE_MED_SLOT) {
           dismissActiveNotificationsBySlot(context, oldSlot)
+        } else if (oldSlot.isEmpty() && oldTodoId.isNotEmpty()) {
+          dismissActiveNotificationsByTodoId(context, oldTodoId)
         }
       }
+    }
+
+    // Layer 2b: reconcile tracked fired notifications (covers expired one-shot todos dropped from KEY_ALARMS_JSON)
+    val keptFired = JSONArray()
+    val rawFired = prefs.getString(KEY_FIRED_NOTIFS_JSON, "[]") ?: "[]"
+    try {
+      val firedArr = JSONArray(rawFired)
+      for (i in 0 until firedArr.length()) {
+        val obj = firedArr.optJSONObject(i) ?: continue
+        val entryNotifId = obj.optInt("notifId", -1)
+        val entryTodoId = obj.optString("id", "").trim()
+        val entrySlot = obj.optString("slot", "").trim()
+        if (
+          ReminderReconcileLogic.shouldKeepNotification(
+            entryNotifId,
+            entryTodoId,
+            entrySlot,
+            stillPendingNotifIds,
+            stillPendingTodoIds,
+            stillPendingMedSlots
+          )
+        ) {
+          keptFired.put(obj)
+        } else {
+          dismissSpecificNotification(context, entryNotifId, entryTodoId, entrySlot)
+          if (entrySlot.isNotEmpty()) {
+            dismissActiveNotificationsBySlot(context, entrySlot)
+          } else if (entryTodoId.isNotEmpty()) {
+            dismissActiveNotificationsByTodoId(context, entryTodoId)
+          }
+        }
+      }
+    } catch (_: Exception) {
+    }
+
+    // Layer 2c: reconcile tracked snooze alarms so completed/deleted items won't re-ring after snooze
+    val keptSnoozes = JSONArray()
+    val rawSnoozes = prefs.getString(KEY_SNOOZED_ALARMS_JSON, "[]") ?: "[]"
+    try {
+      val snoozeArr = JSONArray(rawSnoozes)
+      for (i in 0 until snoozeArr.length()) {
+        val obj = snoozeArr.optJSONObject(i) ?: continue
+        val entryNotifId = obj.optInt("notifId", -1)
+        val entryTodoId = obj.optString("id", "").trim()
+        val entrySlot = obj.optString("slot", "").trim()
+        val triggerAtMs = obj.optLong("triggerAtMs", 0L)
+        if (
+          !ReminderReconcileLogic.shouldKeepNotification(
+            entryNotifId,
+            entryTodoId,
+            entrySlot,
+            stillPendingNotifIds,
+            stillPendingTodoIds,
+            stillPendingMedSlots
+          )
+        ) {
+          if (entryNotifId > 0) {
+            cancelSingleAlarm(context, entryNotifId)
+          }
+          dismissSpecificNotification(context, entryNotifId, entryTodoId, entrySlot)
+        } else if (triggerAtMs > now) {
+          keptSnoozes.put(obj)
+        }
+      }
+    } catch (_: Exception) {
     }
 
     prefs.edit()
       .putString(KEY_ALARMS_JSON, saved.toString())
       .putString(KEY_MED_PLANS_JSON, savedMedPlans.toString())
       .putString(KEY_MED_PLANS_DATE, todayKey)
+      .putString(KEY_FIRED_NOTIFS_JSON, keptFired.toString())
+      .putString(KEY_SNOOZED_ALARMS_JSON, keptSnoozes.toString())
       .apply()
     return count
   }
@@ -1846,12 +2143,15 @@ class ReminderPlaybackService : Service() {
 
   private fun detachAndStop() {
     ReminderAlarmHelper.activeForegroundNotifId = -1
+    val shouldRemove = ReminderAlarmHelper.removeForegroundOnDestroy
+    ReminderAlarmHelper.removeForegroundOnDestroy = false
     try {
+      val mode = if (shouldRemove) STOP_FOREGROUND_REMOVE else STOP_FOREGROUND_DETACH
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-        stopForeground(STOP_FOREGROUND_DETACH)
+        stopForeground(mode)
       } else {
         @Suppress("DEPRECATION")
-        stopForeground(false)
+        stopForeground(shouldRemove)
       }
     } catch (_: Exception) {
     }
@@ -1888,6 +2188,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
     val triggerMs = intent.getLongExtra(ReminderAlarmHelper.EXTRA_TRIGGER_MS, System.currentTimeMillis())
 
     ReminderAlarmHelper.dispatchAlarmAlert(context, notifId, todoId, title, body, slot, dosage)
+    ReminderAlarmHelper.recordFiredNotification(context.applicationContext, notifId, todoId, slot)
 
     if (repeatRule == "med_slot" && slot.isNotEmpty()) {
       ReminderAlarmHelper.rescheduleMedSlotAfterFire(context, slot, triggerMs)
@@ -1913,6 +2214,10 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
 
 class ReminderStopSoundReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
+    val notifId = intent.getIntExtra(ReminderAlarmHelper.EXTRA_NOTIF_ID, -1)
+    if (notifId > 0) {
+      ReminderAlarmHelper.clearFiredNotification(context.applicationContext, notifId)
+    }
     ReminderAlarmHelper.stopAllAlertEffects(context)
     try {
       context.stopService(Intent(context, ReminderPlaybackService::class.java))
@@ -1933,9 +2238,14 @@ class ReminderNotificationActionReceiver : BroadcastReceiver() {
     ReminderAlertActivity.dismissIfShowing()
 
     if (action.startsWith(ReminderAlarmHelper.ACTION_MED_CHECKIN_PREFIX)) {
-      if (notifId > 0) {
+      val baseId = ReminderAlarmHelper.canonicalBaseNotifId(todoId, slot, notifId)
+      if (baseId > 0) {
+        ReminderAlarmHelper.dismissNotificationAndSnooze(context, baseId)
+      }
+      if (notifId > 0 && notifId != baseId) {
         ReminderAlarmHelper.dismissNotificationAndSnooze(context, notifId)
       }
+      ReminderAlarmHelper.clearFiredNotification(context.applicationContext, notifId, todoId, slot)
       if (slot.isNotEmpty() && todoId.isNotEmpty()) {
         if (todoId == "test_alarm") {
           Toast.makeText(
@@ -1971,24 +2281,17 @@ class ReminderNotificationActionReceiver : BroadcastReceiver() {
         }
       }
     } else if (action.startsWith(ReminderAlarmHelper.ACTION_MED_SNOOZE_PREFIX)) {
-      if (notifId > 0) {
-        ReminderAlarmHelper.dismissNotificationAndSnooze(context, notifId)
-      }
       val title = intent.getStringExtra(ReminderAlarmHelper.EXTRA_TITLE) ?: "⏰ QuickTodo 提醒"
       val body = intent.getStringExtra(ReminderAlarmHelper.EXTRA_BODY) ?: "你有一条待办提醒到点了"
       val dosage = intent.getStringExtra(ReminderAlarmHelper.EXTRA_DOSAGE) ?: ""
-      val snoozeNotifId = if (notifId > 0) notifId + 100000 else 199999
-      val nextMs = System.currentTimeMillis() + 10 * 60 * 1000L
-      ReminderAlarmHelper.scheduleSingleAlarm(
+      ReminderAlarmHelper.scheduleSnoozeAlarm(
         context.applicationContext,
-        snoozeNotifId,
+        notifId,
         todoId,
         title,
         body,
-        "",
         slot,
-        dosage,
-        nextMs
+        dosage
       )
       Toast.makeText(context.applicationContext, "已推迟 10 分钟再提醒", Toast.LENGTH_SHORT).show()
     }

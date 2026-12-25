@@ -35,10 +35,38 @@ class ReminderAlertActivity : AppCompatActivity() {
         }
       }
     }
+
+    fun dismissIfMatching(
+      notifId: Int = -1,
+      snoozeId: Int = -1,
+      todoId: String = "",
+      slot: String = ""
+    ) {
+      val act = activeRef?.get() ?: return
+      val actNotifId = act.notifId
+      val actTodoId = act.todoId.trim()
+      val actSlot = act.slotText.trim()
+      val cleanTodoId = todoId.trim()
+      val cleanSlot = slot.trim()
+      val matches =
+        (notifId > 0 && actNotifId == notifId) ||
+          (snoozeId > 0 && actNotifId == snoozeId) ||
+          (cleanSlot.isNotEmpty() && actSlot == cleanSlot) ||
+          (cleanSlot.isEmpty() && cleanTodoId.isNotEmpty() && actSlot.isEmpty() && actTodoId == cleanTodoId)
+      if (!matches) return
+      act.runOnUiThread {
+        if (!act.isFinishing && !act.isDestroyed) {
+          act.finish()
+        }
+      }
+    }
   }
 
+  @Volatile
   private var notifId: Int = 9999
+  @Volatile
   private var todoId: String = ""
+  @Volatile
   private var slotText: String = ""
   private var dosageText: String = ""
   private var titleText: String = "⏰ QuickTodo 提醒"
@@ -193,7 +221,14 @@ class ReminderAlertActivity : AppCompatActivity() {
       layoutParams = btnParams(12)
       setOnClickListener {
         ReminderAlarmHelper.stopAllAlertEffects(applicationContext)
-        ReminderAlarmHelper.dismissNotificationAndSnooze(applicationContext, notifId)
+        val baseId = ReminderAlarmHelper.canonicalBaseNotifId(todoId, slotText, notifId)
+        if (baseId > 0) {
+          ReminderAlarmHelper.dismissNotificationAndSnooze(applicationContext, baseId)
+        }
+        if (notifId > 0 && notifId != baseId) {
+          ReminderAlarmHelper.dismissNotificationAndSnooze(applicationContext, notifId)
+        }
+        ReminderAlarmHelper.clearFiredNotification(applicationContext, notifId, todoId, slotText)
         if (slotText.isNotEmpty() && todoId.isNotEmpty()) {
           if (todoId == "test_alarm") {
             Toast.makeText(applicationContext, "✓ 测试打卡成功（不会写入正式数据）", Toast.LENGTH_SHORT).show()
@@ -230,18 +265,14 @@ class ReminderAlertActivity : AppCompatActivity() {
       layoutParams = btnParams(12)
       setOnClickListener {
         ReminderAlarmHelper.stopAllAlertEffects(applicationContext)
-        NotificationManagerCompat.from(this@ReminderAlertActivity).cancel(notifId)
-        val nextMs = System.currentTimeMillis() + 10 * 60 * 1000L
-        ReminderAlarmHelper.scheduleSingleAlarm(
+        ReminderAlarmHelper.scheduleSnoozeAlarm(
           applicationContext,
-          notifId + 100000,
+          notifId,
           todoId,
           titleText,
           bodyText,
-          "",
           slotText,
-          dosageText,
-          nextMs
+          dosageText
         )
         Toast.makeText(applicationContext, "已推迟 10 分钟再提醒", Toast.LENGTH_SHORT).show()
         finish()
@@ -259,6 +290,7 @@ class ReminderAlertActivity : AppCompatActivity() {
       setOnClickListener {
         ReminderAlarmHelper.stopAllAlertEffects(applicationContext)
         NotificationManagerCompat.from(this@ReminderAlertActivity).cancel(notifId)
+        ReminderAlarmHelper.clearFiredNotification(applicationContext, notifId, todoId, slotText)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
           val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
           km?.requestDismissKeyguard(this@ReminderAlertActivity, null)
